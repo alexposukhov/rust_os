@@ -88,6 +88,25 @@ bit report `PERMISSION DENIED`. Mounted filesystems such as `/proc` can be brows
 The built-in font only has A-Z, 0-9, `- . : / _`, so other characters in names appear blank.
 There is no mouse-wheel/scrollbar yet; use the keys for long lists.
 
+## GUI web browser
+
+In `gui`, the taskbar has **FILES**, **WEB** and **EXIT** buttons (the red square on a window
+closes it; WEB/FILES open it again). The browser has BACK, an address bar and GO.
+
+* Click the address bar (or press `g`), type a URL (`example.com` means `http://example.com`),
+  press Enter. While the bar is focused every key is typed, including `q` and Esc (Esc cancels);
+  click the page to unfocus.
+* Click links to follow them. Up/Down/PgUp/PgDn/Home/End or the right-hand scrollbar scroll;
+  Backspace or BACK goes back. The status bar shows the HTTP status, size and page title.
+* It renders HTML text: headings, paragraphs, lists, tables as `|` separated cells, `<pre>`,
+  links (blue, underlined), image alt text, form fields as `[_____]`. No CSS, images or JavaScript;
+  forms cannot be submitted. Text is drawn in capitals (the built-in 5x7 font has no lower case).
+* Loading blocks the desktop (the cursor freezes) until the server answers or times out.
+* **HTTPS is not supported (no TLS).** `http://google.com` answers with a redirect to
+  `https://www.google.com`, so Google and most other big sites cannot be opened; the browser
+  says so. Plain-HTTP sites such as `http://example.com`, `http://neverssl.com` or a server on
+  the host (`python3 -m http.server 8000`, open `http://10.0.2.2:8000/`) work.
+
 ## Mounting (`mount`, `umount`)
 
 There are no disks yet, so mountable filesystems live in RAM:

@@ -1,8 +1,12 @@
 //! Desktop skeleton: software-rendered into a back buffer, blitted to the
 //! BGA framebuffer. Draggable windows, taskbar with uptime, mouse cursor.
-//! Enabled on demand with the `gui` shell command (Esc or Q returns to text).
+//! Enabled on demand with the `gui` shell command. Taskbar: FILES (navigator),
+//! WEB (browser), EXIT; Esc or Q also returns to text (unless the browser's
+//! address bar is being edited).
 
+mod browser;
 mod font;
+mod html;
 mod navigator;
 
 use crate::drivers::{framebuffer, ps2, vga};
@@ -78,6 +82,58 @@ struct Window {
     lines: &'static [&'static str],
     /// Some for the file navigator window (its content is drawn by navigator.rs).
     nav: Option<navigator::Navigator>,
+    /// Some for the web browser window (browser.rs).
+    browser: Option<browser::Browser>,
+}
+
+/// Taskbar buttons: (x, width, label, action).
+#[derive(Clone, Copy, PartialEq)]
+enum Task {
+    Files,
+    Web,
+    Exit,
+}
+
+fn taskButtons(screenW: i32) -> [(i32, i32, &'static str, Task); 3] {
+    [(108, 72, "FILES", Task::Files), (188, 56, "WEB", Task::Web), (screenW - 216, 72, "EXIT", Task::Exit)]
+}
+
+fn newFilesWindow(width: usize, height: usize) -> Window {
+    Window {
+        x: 90,
+        y: 40,
+        w: (width as i32 - 130).clamp(300, 760),
+        h: (height as i32 - TASKBAR_H - 70).clamp(240, 520),
+        title: "FILES",
+        lines: &[],
+        nav: Some(navigator::Navigator::create()),
+        browser: None,
+    }
+}
+
+fn newBrowserWindow(width: usize, height: usize) -> Window {
+    let w = (width as i32 - 120).clamp(400, 1000);
+    Window {
+        x: 50,
+        y: 30,
+        w,
+        h: (height as i32 - TASKBAR_H - 60).clamp(300, 760),
+        title: "WEB",
+        lines: &[],
+        nav: None,
+        browser: Some(browser::Browser::create(browser::columnsFor(w))),
+    }
+}
+
+/// Raises the window of a kind if it exists, otherwise opens a new one.
+fn raiseOrOpen(windows: &mut Vec<Window>, isKind: fn(&Window) -> bool, make: fn(usize, usize) -> Window, width: usize, height: usize) {
+    match windows.iter().position(|w| isKind(w)) {
+        Some(pos) => {
+            let w = windows.remove(pos);
+            windows.push(w);
+        }
+        None => windows.push(make(width, height)),
+    }
 }
 
 fn drawWindow(c: &mut Canvas, win: &Window, active: bool) {
@@ -85,9 +141,13 @@ fn drawWindow(c: &mut Canvas, win: &Window, active: bool) {
     c.fillRect(win.x, win.y, win.w, win.h, 0xD8D8D8);
     c.fillRect(win.x, win.y, win.w, TITLE_H, if active { 0x2060C0 } else { 0x607090 });
     c.drawText(win.x + 8, win.y + 7, win.title, 0xFFFFFF, 2);
-    c.fillRect(win.x + win.w - 24, win.y + 6, 16, 16, 0xC04040);
+    c.fillRect(win.x + win.w - 24, win.y + 6, 16, 16, 0xC04040); // close button
     if let Some(nav) = &win.nav {
         nav.draw(c, win);
+        return;
+    }
+    if let Some(b) = &win.browser {
+        b.draw(c, win);
         return;
     }
     for (i, line) in win.lines.iter().enumerate() {
@@ -106,12 +166,23 @@ fn drawScene(c: &mut Canvas, windows: &[Window], mouse: (i32, i32)) {
     c.fillRect(0, c.h - TASKBAR_H, c.w, TASKBAR_H, 0x1C2430);
     c.fillRect(4, c.h - TASKBAR_H + 4, 96, 20, 0x3070D0);
     c.drawText(12, c.h - TASKBAR_H + 7, "RUSTOS", 0xFFFFFF, 2);
+    for (x, w, label, _) in taskButtons(c.w) {
+        c.fillRect(x, c.h - TASKBAR_H + 4, w, 20, 0x3070D0);
+        c.drawText(x + 8, c.h - TASKBAR_H + 7, label, 0xFFFFFF, 2);
+    }
     let uptime = format!("UP {}", process::uptimeSeconds());
     c.drawText(c.w - 130, c.h - TASKBAR_H + 7, &uptime, 0xE0E0E0, 2);
     c.drawCursor(mouse.0, mouse.1);
 }
 
-/// Runs the desktop until Esc/Q. Returns to the text console afterwards.
+/// Draws the whole desktop into `back` and copies it to the screen.
+fn present(back: &mut [u32], width: usize, height: usize, windows: &[Window], mouse: (i32, i32)) {
+    let mut canvas = Canvas { buf: &mut *back, w: width as i32, h: height as i32 };
+    drawScene(&mut canvas, windows, mouse);
+    framebuffer::blit(back);
+}
+
+/// Runs the desktop until Esc/Q or the EXIT button. Returns to the text console afterwards.
 pub fn run(requested: Option<(usize, usize)>) {
     let (reqW, reqH) = requested.unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
     if reqW < 640 || reqH < 480 || reqW > 2560 || reqH > 1600 || reqW * reqH > MAX_PIXELS {
@@ -137,8 +208,9 @@ pub fn run(requested: Option<(usize, usize)>) {
             w: 380,
             h: 150,
             title: "WELCOME",
-            lines: &["WELCOME TO RUSTOS", "DRAG ME BY MY TITLE BAR", "ESC OR Q: BACK TO SHELL"],
+            lines: &["WELCOME TO RUSTOS", "TASKBAR: FILES WEB EXIT", "DRAG TITLE BARS, RED = CLOSE"],
             nav: None,
+            browser: None,
         },
         Window {
             x: 300,
@@ -148,35 +220,32 @@ pub fn run(requested: Option<(usize, usize)>) {
             title: "SYSTEM",
             lines: &["KERNEL: RUST NO STD", "SCREEN: 32 BIT COLOR", "INPUT: PS2 MOUSE"],
             nav: None,
+            browser: None,
         },
         // File navigator: opens on "/" and is the active window at start.
-        Window {
-            x: 90,
-            y: 40,
-            w: (width as i32 - 130).clamp(300, 760),
-            h: (height as i32 - TASKBAR_H - 70).clamp(240, 520),
-            title: "FILES",
-            lines: &[],
-            nav: Some(navigator::Navigator::create()),
-        },
+        newFilesWindow(width, height),
     ];
     let mut drag: Option<(i32, i32)> = None;
     let mut lastButtons = 0u8;
     let mut lastSeq = u32::MAX;
     let mut lastSecond = u64::MAX;
     let mut dirty = true;
+    let mut quit = false;
     loop {
         while let Some(key) = ps2::popKey() {
-            if key == 0x1B || key == b'q' || key == b'Q' {
-                framebuffer::shutdown();
-                vga::restoreState(&savedText);
-                return;
+            // While the browser's address bar has focus, every key (even q/Esc) is typing.
+            let typing = windows.last().and_then(|w| w.browser.as_ref()).map_or(false, |b| b.isEditing());
+            if !typing && (key == 0x1B || key == b'q' || key == b'Q') {
+                quit = true;
+                break;
             }
-            // Other keys go to the navigator when it is the top window.
+            // Other keys go to the navigator/browser when it is the top window.
             if let Some(top) = windows.last_mut() {
                 let h = top.h;
                 if let Some(nav) = top.nav.as_mut() {
                     dirty |= nav.handleKey(key, h);
+                } else if let Some(b) = top.browser.as_mut() {
+                    dirty |= b.handleKey(key, h);
                 }
             }
         }
@@ -185,30 +254,56 @@ pub fn run(requested: Option<(usize, usize)>) {
         let wasLeft = lastButtons & 1 != 0;
         if left && !wasLeft {
             drag = None;
-            for i in (0..windows.len()).rev() {
-                let hit = {
-                    let w = &windows[i];
-                    mx >= w.x && mx < w.x + w.w && my >= w.y && my < w.y + w.h
-                };
-                if hit {
-                    let w = windows.remove(i);
-                    let inTitle = my < w.y + TITLE_H;
-                    if inTitle {
-                        drag = Some((mx - w.x, my - w.y));
-                    }
-                    windows.push(w); // raise to top
-                    if !inTitle {
-                        if let Some(mut top) = windows.pop() {
-                            if let Some(mut nav) = top.nav.take() {
-                                nav.handleClick(mx, my, &top);
-                                top.nav = Some(nav);
-                            }
-                            windows.push(top);
+            if my >= height as i32 - TASKBAR_H {
+                for (x, w, _, action) in taskButtons(width as i32) {
+                    if mx >= x && mx < x + w {
+                        match action {
+                            Task::Files => raiseOrOpen(&mut windows, |w| w.nav.is_some(), newFilesWindow, width, height),
+                            Task::Web => raiseOrOpen(&mut windows, |w| w.browser.is_some(), newBrowserWindow, width, height),
+                            Task::Exit => quit = true,
                         }
+                        dirty = true;
                     }
-                    break;
+                }
+            } else {
+                for i in (0..windows.len()).rev() {
+                    let hit = {
+                        let w = &windows[i];
+                        mx >= w.x && mx < w.x + w.w && my >= w.y && my < w.y + w.h
+                    };
+                    if hit {
+                        let w = windows.remove(i);
+                        let inTitle = my < w.y + TITLE_H;
+                        let closeHit = inTitle && mx >= w.x + w.w - 24 && mx < w.x + w.w - 8 && my >= w.y + 6 && my < w.y + 22;
+                        dirty = true;
+                        if closeHit {
+                            break; // the window is dropped
+                        }
+                        if inTitle {
+                            drag = Some((mx - w.x, my - w.y));
+                        }
+                        windows.push(w); // raise to top
+                        if !inTitle {
+                            if let Some(mut top) = windows.pop() {
+                                if let Some(mut nav) = top.nav.take() {
+                                    nav.handleClick(mx, my, &top);
+                                    top.nav = Some(nav);
+                                } else if let Some(mut b) = top.browser.take() {
+                                    b.handleClick(mx, my, &top);
+                                    top.browser = Some(b);
+                                }
+                                windows.push(top);
+                            }
+                        }
+                        break;
+                    }
                 }
             }
+        }
+        if quit {
+            framebuffer::shutdown();
+            vga::restoreState(&savedText);
+            return;
         }
         if !left {
             drag = None;
@@ -219,12 +314,18 @@ pub fn run(requested: Option<(usize, usize)>) {
                 w.y = my - oy;
             }
         }
+        // A browser navigation blocks while the network answers: show "LOADING" first.
+        if let Some(i) = windows.iter().position(|w| w.browser.as_ref().map_or(false, |b| b.hasPending())) {
+            present(&mut back, width, height, &windows, (mx, my));
+            if let Some(b) = windows[i].browser.as_mut() {
+                b.runPending();
+            }
+            dirty = true;
+        }
         let second = process::uptimeSeconds();
         if dirty || seq != lastSeq || buttons != lastButtons || second != lastSecond {
             dirty = false;
-            let mut canvas = Canvas { buf: &mut back, w: width as i32, h: height as i32 };
-            drawScene(&mut canvas, &windows, (mx, my));
-            framebuffer::blit(&back);
+            present(&mut back, width, height, &windows, (mx, my));
             lastSeq = seq;
             lastSecond = second;
         }
