@@ -52,6 +52,7 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
         "tree" => cmdTree(sh, args, io),
         "ifconfig" => cmdIfconfig(args, io),
         "ping" => cmdPing(args),
+        "curl" => cmdCurl(sh, args, io),
         "mount" => cmdMount(sh, args, io),
         "umount" => cmdUmount(sh, args),
         "cp" => cmdCp(sh, args),
@@ -211,7 +212,7 @@ fn splitLines(data: &[u8]) -> Vec<&[u8]> {
 fn cmdHelp(io: &mut Io) -> i32 {
     emit(
         io,
-        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod mount umount tree ifconfig ping cp mv head tail wc grep\n\
+        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod mount umount tree ifconfig ping curl cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
          \x20         vi (vim) mc (commander) gui true false shutdown (halt, poweroff) reboot\n\
          Scripting: rush/rsh FILE, ./script.rsh (needs +x, .rsh and #!/bin/rsh), source, test/[ ],\n\
@@ -1302,6 +1303,81 @@ fn cmdPing(args: &[String]) -> i32 {
     }
     println!("{} packets transmitted, {} received", sent, got);
     if got > 0 { 0 } else { 1 }
+}
+
+/// `curl [-X METHOD] [-d DATA|@FILE] [-H "Name: value"] [-i] [-o FILE] http://host[:port]/path`
+/// GET by default, POST when -d is given. Plain HTTP only (no TLS).
+fn cmdCurl(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
+    use crate::net;
+    let mut method: Option<String> = None;
+    let mut data: Option<String> = None;
+    let mut headers: Vec<String> = Vec::new();
+    let mut include = false;
+    let mut outFile: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let needsValue = matches!(a, "-X" | "-d" | "--data" | "-H" | "-o");
+        if needsValue && i + 1 >= args.len() {
+            println!("curl: option {} needs a value", a);
+            return 1;
+        }
+        match a {
+            "-X" => method = Some(args[i + 1].to_ascii_uppercase()),
+            "-d" | "--data" => data = Some(args[i + 1].clone()),
+            "-H" => headers.push(args[i + 1].clone()),
+            "-o" => outFile = Some(args[i + 1].clone()),
+            "-i" => include = true,
+            _ if a.starts_with('-') && a.len() > 1 => {
+                println!("curl: unknown option '{}' (supported: -X -d -H -i -o)", a);
+                return 1;
+            }
+            _ => url = Some(args[i].clone()),
+        }
+        i += if needsValue { 2 } else { 1 };
+    }
+    let url = match url {
+        Some(u) => u,
+        None => {
+            println!("curl: usage: curl [-X METHOD] [-d DATA|@FILE] [-H 'Name: value'] [-i] [-o FILE] http://host[:port]/path");
+            return 1;
+        }
+    };
+    let body: Vec<u8> = match &data {
+        Some(d) if d.starts_with('@') => match fs::instance().readFile(&d[1..], sh.cwd) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("curl: {}: {}", &d[1..], e);
+                return 1;
+            }
+        },
+        Some(d) => d.clone().into_bytes(),
+        None => Vec::new(),
+    };
+    let method = method.unwrap_or_else(|| String::from(if data.is_some() { "POST" } else { "GET" }));
+    let resp = match net::http::request(&method, &url, &headers, &body) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("curl: {}", e);
+            return 1;
+        }
+    };
+    if include {
+        io.out.extend_from_slice(resp.head.replace("\r\n", "\n").as_bytes());
+        io.out.extend_from_slice(b"\n\n");
+    }
+    match outFile {
+        Some(f) => {
+            if let Err(e) = fs::instance().writeFile(&f, sh.cwd, &resp.body, false) {
+                println!("curl: {}: {}", f, e);
+                return 1;
+            }
+            println!("HTTP {}: saved {} bytes to {}", resp.status, resp.body.len(), f);
+        }
+        None => io.out.extend_from_slice(&resp.body),
+    }
+    0
 }
 
 fn cmdUmount(sh: &mut Shell, args: &[String]) -> i32 {

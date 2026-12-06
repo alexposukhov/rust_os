@@ -152,10 +152,28 @@ log prints `net: eth0 <mac> 10.0.2.15`. Defaults match QEMU's built-in network: 
 / # ping 10.0.2.3
 / # ifconfig eth0 10.0.2.20 255.255.255.0 10.0.2.2   # change settings
 ```
+### HTTP (`curl`)
+
+```
+/ # curl http://10.0.2.2:8000/                        # GET from the host
+/ # curl -i http://example.com/                       # include response headers
+/ # curl -d 'name=rust&v=1' http://10.0.2.2:8000/     # POST (form encoded)
+/ # curl -X POST -H 'Content-Type: application/json' -d '{"a":1}' http://10.0.2.2:8000/api
+/ # curl -d @/tmp/body.txt http://10.0.2.2:8000/      # POST the contents of a file
+/ # curl -o /tmp/page.html http://example.com/        # save the body to a file
+```
+Options: `-X METHOD`, `-d DATA|@FILE` (implies POST), `-H 'Name: value'` (repeatable), `-i`, `-o FILE`.
+The host as seen from the guest is `10.0.2.2`, so `python3 -m http.server 8000` on the
+host serves GETs, and `nc -l 8000` on the host prints a raw POST. Host names are resolved
+through QEMU's DNS (10.0.2.3). Only plain `http://` works: **there is no TLS, so
+`https://` URLs are refused**. The client speaks HTTP/1.0 with `Connection: close`,
+follows no redirects, and stops at 4 MiB. Underneath: `src/net/` has UDP, a DNS resolver
+(`dns.rs`), a blocking stop-and-wait TCP client (`tcp.rs`) and the HTTP client (`http.rs`).
+
 Layers: `src/drivers/virtio.rs` (shared transport) and `virtionet.rs` (NIC) -> `src/net/`
 (Ethernet, ARP, IPv4, ICMP echo). Frames are received by polling while a command waits, so
 there is no background reception and ping times have 10 ms granularity. Not implemented:
-UDP, TCP, DHCP, DNS (so `ping` takes only dotted addresses), IPv6, fragmentation.
+a TCP server, DHCP, TLS, IPv6, IP fragmentation (`ping` takes only dotted addresses; `curl` resolves names).
 SLIRP does not forward ICMP to the real internet in every setup, so pinging external
 addresses may time out even though 10.0.2.2/10.0.2.3 answer.
 

@@ -1,5 +1,6 @@
 //! Minimal network stack on top of the virtio-net driver: Ethernet, ARP,
-//! IPv4 and ICMP echo (ping). No TCP/UDP/DNS yet.
+//! IPv4, ICMP echo (ping), UDP (for DNS), a blocking TCP client (tcp.rs),
+//! a DNS resolver (dns.rs) and an HTTP/1.0 client (http.rs). No TLS, no TCP server.
 //!
 //! Design decisions:
 //!   * No interrupts: frames are received by polling (`pollOnce`), which the
@@ -7,6 +8,10 @@
 //!     echo requests addressed to us are answered during that polling.
 //!   * Static addressing with QEMU user-mode (SLIRP) defaults: 10.0.2.15/24,
 //!     gateway 10.0.2.2. `ifconfig` can change it.
+
+pub mod http;
+mod dns;
+mod tcp;
 
 use crate::drivers::virtionet::NetDevice;
 use crate::interrupts;
@@ -21,6 +26,8 @@ const ECHO_ID: u16 = 0x5253;
 const ARP_CACHE_MAX: usize = 16;
 const ARP_WAIT_TICKS: u64 = 100;
 const ARP_TRIES: usize = 3;
+/// Local UDP port our DNS queries come from (replies to it are kept for the resolver).
+const DNS_LOCAL_PORT: u16 = 40053;
 
 struct EchoReply {
     from: [u8; 4],
@@ -35,6 +42,11 @@ struct Net {
     ip: [u8; 4],
     mask: [u8; 4],
     gateway: [u8; 4],
+    /// DNS server (QEMU's built-in one by default).
+    dns: [u8; 4],
+    tcp: Option<tcp::Conn>,
+    /// Last UDP payload received on DNS_LOCAL_PORT.
+    udpIn: Option<Vec<u8>>,
     arp: Vec<([u8; 4], [u8; 6])>,
     reply: Option<EchoReply>,
     ipId: u16,
@@ -61,6 +73,9 @@ pub fn init() {
                 ip: [10, 0, 2, 15],
                 mask: [255, 255, 255, 0],
                 gateway: [10, 0, 2, 2],
+                dns: [10, 0, 2, 3],
+                tcp: None,
+                udpIn: None,
                 arp: Vec::new(),
                 reply: None,
                 ipId: 1,
@@ -170,10 +185,14 @@ impl Net {
     }
 
     /// Processes every frame waiting in the receive queue.
-    fn pollOnce(&mut self) {
+    /// Returns how many frames were handled (callers sleep only when it is 0).
+    fn pollOnce(&mut self) -> usize {
+        let mut handled = 0;
         while let Some(frame) = self.dev.receive() {
             self.handleFrame(&frame);
+            handled += 1;
         }
+        handled
     }
 
     fn handleFrame(&mut self, f: &[u8]) {
@@ -227,8 +246,20 @@ impl Net {
         }
         self.learn(src, srcMac);
         let payload = &p[ihl..total];
-        if p[9] != 1 || payload.len() < 8 {
-            return; // only ICMP is implemented
+        match p[9] {
+            6 => {
+                self.handleTcp(src, payload);
+                return;
+            }
+            17 => {
+                self.handleUdp(payload);
+                return;
+            }
+            1 => {}
+            _ => return,
+        }
+        if payload.len() < 8 {
+            return;
         }
         match payload[0] {
             8 => {
@@ -251,6 +282,28 @@ impl Net {
             }
             _ => {}
         }
+    }
+
+    /// Keeps the payload of UDP datagrams addressed to our DNS client port.
+    fn handleUdp(&mut self, d: &[u8]) {
+        if d.len() < 8 {
+            return;
+        }
+        let dstPort = u16::from_be_bytes([d[2], d[3]]);
+        let len = (u16::from_be_bytes([d[4], d[5]]) as usize).clamp(8, d.len());
+        if dstPort == DNS_LOCAL_PORT {
+            self.udpIn = Some(d[8..len].to_vec());
+        }
+    }
+
+    fn sendUdp(&mut self, dst: [u8; 4], dstPort: u16, srcPort: u16, payload: &[u8]) -> Result<(), &'static str> {
+        let mut u = Vec::with_capacity(8 + payload.len());
+        u.extend_from_slice(&srcPort.to_be_bytes());
+        u.extend_from_slice(&dstPort.to_be_bytes());
+        u.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        u.extend_from_slice(&[0, 0]); // checksum 0 = none (allowed for IPv4)
+        u.extend_from_slice(payload);
+        self.sendIp(dst, 17, &u, true)
     }
 
     /// MAC for `ip`; with `wait`, sends ARP requests and polls for the answer.
