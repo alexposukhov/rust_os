@@ -26,6 +26,7 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
         "rmdir" => cmdRmdir(sh, args),
         "rm" => cmdRm(sh, args),
         "touch" => cmdTouch(sh, args),
+        "chmod" => cmdChmod(sh, args),
         "cp" => cmdCp(sh, args),
         "mv" => cmdMv(sh, args),
         "head" => cmdHeadTail(sh, args, io, true),
@@ -180,7 +181,7 @@ fn splitLines(data: &[u8]) -> Vec<&[u8]> {
 fn cmdHelp(io: &mut Io) -> i32 {
     emit(
         io,
-        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch cp mv head tail wc grep\n\
+        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
          \x20         vi (vim) gui true false shutdown (halt, poweroff) reboot\n\
          Syntax:   cmd1 | cmd2   cmd > file   cmd >> file   cmd < file   a; b   VAR=x   $VAR   $?\n\
@@ -215,6 +216,10 @@ fn cmdCd(sh: &mut Shell, args: &[String]) -> i32 {
             println!("cd: {}: Not a directory", target);
             1
         }
+        Some(i) if f.mode(i) & 0o100 == 0 => {
+            println!("cd: {}: Permission denied", target);
+            1
+        }
         Some(i) => {
             sh.cwd = i;
             0
@@ -225,8 +230,7 @@ fn cmdCd(sh: &mut Shell, args: &[String]) -> i32 {
 fn lsLine(io: &mut Io, i: usize, long: bool) {
     let f = fs::instance();
     if long {
-        let mode = if f.isDir(i) { "drwxr-xr-x" } else { "-rw-r--r--" };
-        emit(io, &format!("{} {:>8} {}\n", mode, f.size(i), f.name(i)));
+        emit(io, &format!("{} {:>8} {}\n", f.modeString(i), f.size(i), f.name(i)));
     } else {
         emit(io, &format!("{}\n", f.name(i)));
     }
@@ -244,6 +248,10 @@ fn cmdLs(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
         match f.resolve(p, sh.cwd) {
             None => {
                 println!("ls: {}: No such file or directory", p);
+                status = 1;
+            }
+            Some(i) if f.isDir(i) && f.mode(i) & 0o400 == 0 => {
+                println!("ls: {}: Permission denied", p);
                 status = 1;
             }
             Some(i) if f.isDir(i) => {
@@ -376,6 +384,123 @@ fn cmdTouch(sh: &Shell, args: &[String]) -> i32 {
         if let Err(e) = fs::instance().makeFile(p, sh.cwd) {
             println!("touch: {}: {}", p, e);
             status = 1;
+        }
+    }
+    status
+}
+
+/// Computes a new mode from a chmod spec: octal ("755", "0644") or symbolic
+/// ("u+x", "go-w", "a=rx", "+x", "u=rw,g=r"). Returns None if malformed.
+fn applyMode(spec: &str, old: u16, isDir: bool) -> Option<u16> {
+    if spec.is_empty() {
+        return None;
+    }
+    if spec.chars().all(|c| c.is_digit(8)) {
+        if spec.len() > 4 {
+            return None;
+        }
+        let mut value: u16 = 0;
+        for c in spec.chars() {
+            value = (value << 3) | c.to_digit(8)? as u16;
+        }
+        return Some(value & 0o777);
+    }
+    let mut mode = old;
+    for clause in spec.split(',') {
+        let chars: Vec<char> = clause.chars().collect();
+        let mut i = 0;
+        let (mut u, mut g, mut o) = (false, false, false);
+        while i < chars.len() && matches!(chars[i], 'u' | 'g' | 'o' | 'a') {
+            match chars[i] {
+                'u' => u = true,
+                'g' => g = true,
+                'o' => o = true,
+                _ => {
+                    u = true;
+                    g = true;
+                    o = true;
+                }
+            }
+            i += 1;
+        }
+        if !u && !g && !o {
+            u = true;
+            g = true;
+            o = true; // no "who" means all
+        }
+        let op = *chars.get(i)?;
+        if !matches!(op, '+' | '-' | '=') {
+            return None;
+        }
+        i += 1;
+        let mut perm: u16 = 0;
+        for &c in &chars[i..] {
+            perm |= match c {
+                'r' => 4,
+                'w' => 2,
+                'x' => 1,
+                'X' => {
+                    if isDir || old & 0o111 != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                _ => return None,
+            };
+        }
+        let mut who: u16 = 0;
+        let mut bits: u16 = 0;
+        if u {
+            who |= 0o700;
+            bits |= perm << 6;
+        }
+        if g {
+            who |= 0o070;
+            bits |= perm << 3;
+        }
+        if o {
+            who |= 0o007;
+            bits |= perm;
+        }
+        mode = match op {
+            '+' => mode | bits,
+            '-' => mode & !bits,
+            _ => (mode & !who) | bits,
+        };
+    }
+    Some(mode & 0o777)
+}
+
+fn cmdChmod(sh: &Shell, args: &[String]) -> i32 {
+    // Flags are only taken before the mode so that "-w" style symbolic modes work.
+    let recursive = args.get(1).map_or(false, |a| a.as_str() == "-R");
+    let rest = &args[if recursive { 2 } else { 1 }..];
+    if rest.len() < 2 {
+        println!("chmod: usage: chmod [-R] MODE FILE...   (e.g. 755, u+x, go-w)");
+        return 1;
+    }
+    let spec = rest[0].as_str();
+    let f = fs::instance();
+    let mut status = 0;
+    for path in &rest[1..] {
+        let root = match f.resolve(path, sh.cwd) {
+            Some(i) => i,
+            None => {
+                println!("chmod: {}: No such file or directory", path);
+                status = 1;
+                continue;
+            }
+        };
+        let targets = if recursive { f.subtree(root) } else { alloc::vec![root] };
+        for i in targets {
+            match applyMode(spec, f.mode(i), f.isDir(i)) {
+                Some(m) => f.setMode(i, m),
+                None => {
+                    println!("chmod: invalid mode: '{}'", spec);
+                    return 1;
+                }
+            }
         }
     }
     status

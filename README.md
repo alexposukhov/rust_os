@@ -44,7 +44,7 @@ You should reach the prompt `/ # ` after the boot log.
 
 ## Shell
 
-Builtins: `help echo pwd cd ls cat mkdir rmdir rm touch cp mv head tail wc grep
+Builtins: `help echo pwd cd ls cat mkdir rmdir rm touch chmod cp mv head tail wc grep
 sort seq ps spawn kill sleep free uptime uname env export clear gui true false shutdown reboot`
 (`halt` and `poweroff` are aliases of `shutdown`; `shutdown -r` reboots).
 
@@ -57,6 +57,22 @@ Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 / # cat /tmp/a | grep -i HEL
 / # spawn 3        # background kernel task, see it in `ps`
 / # gui            # desktop; drag windows with the mouse, Esc/Q to leave
+```
+
+## Permissions (`chmod`)
+
+Every file/directory has rwx bits shown by `ls -l`. Files default to `rw-r--r--`,
+directories to `rwxr-xr-x`. There is a single user who owns everything, so only the
+**owner** bits are enforced: no `r` blocks reading (`cat`, `cp` source, `vi`), no `w`
+blocks writing (`>`, `vi :w`), on a directory `w` is needed to create/remove/rename
+entries, `r` to list it and `x` to `cd` into it.
+
+```
+/ # chmod 444 /home/readme.txt        # octal
+/ # echo x >> /home/readme.txt        # -> Permission denied
+/ # chmod u+w /home/readme.txt        # symbolic: [ugoa][+-=][rwxX], comma separated
+/ # chmod -R go-w /home                # recursive
+/ # ls -l /home
 ```
 
 ## Editor (`vi` / `vim`)

@@ -6,7 +6,15 @@ use crate::sync::Global;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Default permissions for new nodes (like umask 022).
+const DEFAULT_DIR_MODE: u16 = 0o755;
+const DEFAULT_FILE_MODE: u16 = 0o644;
+
 struct Node {
+    /// rwx bits for user/group/owner (0o777). Design decision: there is a
+    /// single user, who owns everything, so only the *owner* bits (0o700) are
+    /// enforced; group/other bits are stored and shown for compatibility.
+    mode: u16,
     name: String,
     parent: usize,
     isDir: bool,
@@ -28,6 +36,7 @@ pub fn instance() -> &'static mut Fs {
 pub fn init() {
     let fs = instance();
     fs.nodes.push(Node {
+        mode: DEFAULT_DIR_MODE,
         name: String::new(),
         parent: 0,
         isDir: true,
@@ -72,6 +81,38 @@ impl Fs {
 
     pub fn isDir(&self, i: usize) -> bool {
         self.nodes[i].isDir
+    }
+
+    pub fn mode(&self, i: usize) -> u16 {
+        self.nodes[i].mode
+    }
+
+    pub fn setMode(&mut self, i: usize, mode: u16) {
+        self.nodes[i].mode = mode & 0o777;
+    }
+
+    /// ls -l style string, e.g. "drwxr-xr-x".
+    pub fn modeString(&self, i: usize) -> String {
+        let n = &self.nodes[i];
+        let mut s = String::new();
+        s.push(if n.isDir { 'd' } else { '-' });
+        for shift in [6u16, 3, 0] {
+            let bits = (n.mode >> shift) & 7;
+            s.push(if bits & 4 != 0 { 'r' } else { '-' });
+            s.push(if bits & 2 != 0 { 'w' } else { '-' });
+            s.push(if bits & 1 != 0 { 'x' } else { '-' });
+        }
+        s
+    }
+
+    /// The node and everything below it (for chmod -R).
+    pub fn subtree(&self, i: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        out.push(i);
+        for &c in &self.nodes[i].children {
+            out.extend(self.subtree(c));
+        }
+        out
     }
 
     pub fn name(&self, i: usize) -> &str {
@@ -125,7 +166,8 @@ impl Fs {
     }
 
     fn addNode(&mut self, parent: usize, name: String, isDir: bool) -> usize {
-        let node = Node { name, parent, isDir, children: Vec::new(), data: Vec::new(), alive: true };
+        let mode = if isDir { DEFAULT_DIR_MODE } else { DEFAULT_FILE_MODE };
+        let node = Node { mode, name, parent, isDir, children: Vec::new(), data: Vec::new(), alive: true };
         let idx = match self.nodes.iter().position(|n| !n.alive) {
             Some(slot) => {
                 self.nodes[slot] = node;
@@ -149,6 +191,9 @@ impl Fs {
         if self.findChild(parent, &name).is_some() {
             return Err("File exists");
         }
+        if self.nodes[parent].mode & 0o200 == 0 {
+            return Err("Permission denied");
+        }
         Ok(self.addNode(parent, name, true))
     }
 
@@ -158,12 +203,20 @@ impl Fs {
         match self.findChild(parent, &name) {
             Some(i) if self.nodes[i].isDir => Err("Is a directory"),
             Some(i) => Ok(i),
-            None => Ok(self.addNode(parent, name, false)),
+            None => {
+                if self.nodes[parent].mode & 0o200 == 0 {
+                    return Err("Permission denied");
+                }
+                Ok(self.addNode(parent, name, false))
+            }
         }
     }
 
     pub fn writeFile(&mut self, path: &str, cwd: usize, data: &[u8], append: bool) -> Result<(), &'static str> {
         let i = self.makeFile(path, cwd)?;
+        if self.nodes[i].mode & 0o200 == 0 {
+            return Err("Permission denied");
+        }
         if !append {
             self.nodes[i].data.clear();
         }
@@ -175,6 +228,9 @@ impl Fs {
         let i = self.resolve(path, cwd).ok_or("No such file or directory")?;
         if self.nodes[i].isDir {
             return Err("Is a directory");
+        }
+        if self.nodes[i].mode & 0o400 == 0 {
+            return Err("Permission denied");
         }
         Ok(self.nodes[i].data.clone())
     }
@@ -196,6 +252,9 @@ impl Fs {
             return Err("Permission denied");
         }
         let parent = self.nodes[i].parent;
+        if self.nodes[parent].mode & 0o200 == 0 {
+            return Err("Permission denied");
+        }
         self.nodes[parent].children.retain(|&c| c != i);
         self.killRecursive(i);
         Ok(())
@@ -223,6 +282,9 @@ impl Fs {
             return Err("File exists");
         }
         let oldParent = self.nodes[i].parent;
+        if self.nodes[oldParent].mode & 0o200 == 0 || self.nodes[newParent].mode & 0o200 == 0 {
+            return Err("Permission denied");
+        }
         self.nodes[oldParent].children.retain(|&c| c != i);
         self.nodes[i].parent = newParent;
         self.nodes[i].name = newName;
