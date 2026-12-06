@@ -1085,7 +1085,7 @@ fn cmdMount(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
     let ty = match fstype {
         Some(t) => t,
         None => {
-            println!("mount: filesystem type required: mount -t tmpfs|ramfs|proc [SOURCE] DIR");
+            println!("mount: filesystem type required: mount -t tmpfs|ramfs|proc|9p [SOURCE] DIR");
             return 1;
         }
     };
@@ -1108,6 +1108,11 @@ fn cmdMount(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
         Ok(_) => 0,
         Err(e) => {
             println!("mount: {}: {}", dir, e);
+            if ty == "9p" {
+                if let Some(t) = crate::drivers::ninep::tag() {
+                    println!("mount: this machine exports the 9p tag '{}'", t);
+                }
+            }
             1
         }
     }

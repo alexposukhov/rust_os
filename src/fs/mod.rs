@@ -2,6 +2,7 @@
 //! Design decision: indices instead of pointers keep it safe Rust and make
 //! deletion trivial (slots are recycled). Node 0 is always the root.
 
+mod hostmount;
 mod mount;
 
 use crate::sync::Global;
@@ -13,6 +14,10 @@ const DEFAULT_DIR_MODE: u16 = 0o755;
 const DEFAULT_FILE_MODE: u16 = 0o644;
 
 struct Node {
+    /// True for nodes of a `9p` mount: content and changes go to the host folder.
+    remote: bool,
+    /// Size reported by the host for remote files (`data` stays empty).
+    hostSize: usize,
     /// Non-zero for virtual files of a `proc` mount: the content is generated
     /// on every read (see `Fs::generate` in mount.rs) instead of stored.
     generator: u8,
@@ -76,6 +81,8 @@ pub fn instance() -> &'static mut Fs {
 pub fn init() {
     let fs = instance();
     fs.nodes.push(Node {
+        remote: false,
+        hostSize: 0,
         generator: 0,
         mode: DEFAULT_DIR_MODE,
         name: String::new(),
@@ -195,6 +202,9 @@ impl Fs {
     }
 
     pub fn size(&self, i: usize) -> usize {
+        if self.nodes[i].remote && !self.nodes[i].isDir {
+            return self.nodes[i].hostSize;
+        }
         self.nodes[i].data.len()
     }
 
@@ -243,7 +253,7 @@ impl Fs {
 
     /// Allocates a node slot without linking it into any directory.
     fn newDetached(&mut self, parent: usize, name: String, isDir: bool, mode: u16) -> usize {
-        let node = Node { generator: 0, mode, name, parent, isDir, children: Vec::new(), data: Vec::new(), alive: true };
+        let node = Node { remote: false, hostSize: 0, generator: 0, mode, name, parent, isDir, children: Vec::new(), data: Vec::new(), alive: true };
         match self.nodes.iter().position(|n| !n.alive) {
             Some(slot) => {
                 self.nodes[slot] = node;
@@ -276,7 +286,7 @@ impl Fs {
             return Err("Permission denied");
         }
         self.checkWritable(parent)?;
-        Ok(self.addNode(parent, name, true))
+        self.addChild(parent, name, true)
     }
 
     /// Creates an empty file, or returns the existing file's index.
@@ -290,7 +300,7 @@ impl Fs {
                     return Err("Permission denied");
                 }
                 self.checkWritable(parent)?;
-                Ok(self.addNode(parent, name, false))
+                self.addChild(parent, name, false)
             }
         }
     }
@@ -301,6 +311,9 @@ impl Fs {
             return Err("Permission denied");
         }
         self.checkWritable(i)?;
+        if self.nodes[i].remote {
+            return self.hostWrite(i, data, append);
+        }
         if !append {
             self.nodes[i].data.clear();
         }
@@ -315,6 +328,9 @@ impl Fs {
         }
         if self.nodes[i].mode & 0o400 == 0 {
             return Err("Permission denied");
+        }
+        if self.nodes[i].remote {
+            return self.hostRead(i);
         }
         if self.nodes[i].generator != 0 {
             return Ok(self.generate(self.nodes[i].generator));
@@ -345,6 +361,9 @@ impl Fs {
         self.checkWritable(parent)?;
         if self.hasMountWithin(i) {
             return Err("Device or resource busy"); // a mount point or mount root is in the way
+        }
+        if self.nodes[i].remote {
+            self.hostRemoveTree(i)?; // host first; local children are dropped as they go
         }
         self.nodes[parent].children.retain(|&c| c != i);
         self.killRecursive(i);
@@ -380,6 +399,9 @@ impl Fs {
         self.checkWritable(newParent)?;
         if self.hasMountWithin(i) {
             return Err("Device or resource busy");
+        }
+        if self.nodes[i].remote || self.nodes[newParent].remote {
+            self.hostRename(i, oldParent, newParent, &newName)?;
         }
         self.nodes[oldParent].children.retain(|&c| c != i);
         self.nodes[i].parent = newParent;

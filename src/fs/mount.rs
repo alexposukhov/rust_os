@@ -3,6 +3,7 @@
 //! Supported filesystem types (RustOS has no block devices yet, so everything
 //! lives in RAM):
 //!   * `tmpfs` / `ramfs` - a fresh, empty, writable tree.
+//!   * `9p`              - a host folder shared by QEMU (virtio-9p), see hostmount.rs.
 //!   * `proc`            - read-only virtual files generated on every read:
 //!                         uptime, meminfo, version, mounts, tasks.
 //!
@@ -21,12 +22,12 @@ use alloc::vec::Vec;
 
 pub(super) struct Mount {
     /// The directory the filesystem is mounted on (as seen before mounting).
-    point: usize,
+    pub(super) point: usize,
     /// Root node of the mounted filesystem.
-    root: usize,
-    fstype: &'static str,
-    source: String,
-    readOnly: bool,
+    pub(super) root: usize,
+    pub(super) fstype: &'static str,
+    pub(super) source: String,
+    pub(super) readOnly: bool,
 }
 
 /// Files of a `proc` mount and their generator ids (see `Fs::generate`).
@@ -71,7 +72,7 @@ impl Fs {
     }
 
     /// The nearest mount containing node `i`, if it is not on the root filesystem.
-    fn mountOf(&self, i: usize) -> Option<usize> {
+    pub(super) fn mountOf(&self, i: usize) -> Option<usize> {
         let mut cur = i;
         loop {
             if let Some(k) = self.mounts.iter().position(|m| m.root == cur) {
@@ -98,6 +99,7 @@ impl Fs {
             "tmpfs" => "tmpfs",
             "ramfs" => "ramfs",
             "proc" => "proc",
+            "9p" => "9p",
             _ => return Err("unknown filesystem type"),
         };
         if point == 0 {
@@ -106,9 +108,24 @@ impl Fs {
         if !self.nodes[point].isDir {
             return Err("mount point is not a directory");
         }
+        if kind == "9p" {
+            use crate::drivers::ninep;
+            ninep::connect()?;
+            match ninep::tag() {
+                Some(t) if source == "9p" || source == t => {}
+                _ => return Err("unknown 9p mount tag"),
+            }
+        }
         let parent = self.nodes[point].parent;
         let name = self.nodes[point].name.clone();
         let root = self.newDetached(parent, name, true, 0o755);
+        if kind == "9p" {
+            self.nodes[root].remote = true;
+            if let Err(e) = self.scanHost(root) {
+                self.killRecursive(root);
+                return Err(e);
+            }
+        }
         if kind == "proc" {
             for (fileName, generator) in PROC_FILES {
                 let file = self.newDetached(root, String::from(fileName), false, 0o444);

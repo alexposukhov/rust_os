@@ -7,6 +7,10 @@
 #   ./run.sh [--headless] EXTRA_QEMU_ARGS...
 #
 # Environment: MEM=256M ./run.sh   (default 128M)
+#              SHARE=/some/dir ./run.sh   host folder offered to the guest over
+#                                         virtio-9p (default: ./share, created if
+#                                         missing); in RustOS: mount -t 9p hostshare /mnt
+#              NO9P=1 ./run.sh            do not attach the 9p device
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -31,6 +35,17 @@ if [ "${1:-}" = "--headless" ]; then
     shift
 fi
 
+SHARE_ARGS=()
+if [ "${NO9P:-0}" != "1" ]; then
+    SHARE="${SHARE:-$PWD/share}"
+    mkdir -p "$SHARE"
+    # Legacy (disable-modern) virtio: the kernel driver uses the I/O-port interface.
+    SHARE_ARGS=(
+        -fsdev "local,id=hostshare,path=$SHARE,security_model=none"
+        -device "virtio-9p-pci,fsdev=hostshare,mount_tag=hostshare,disable-modern=on"
+    )
+fi
+
 # -vga std     : Bochs VGA, required by the `gui` command
 # -serial stdio: shell also usable from this terminal
 # -no-reboot   : `reboot` exits QEMU instead of looping
@@ -40,4 +55,5 @@ exec qemu-system-x86_64 \
     "${DISPLAY_ARGS[@]}" \
     -serial stdio \
     -no-reboot \
+    ${SHARE_ARGS[@]+"${SHARE_ARGS[@]}"} \
     "$@"

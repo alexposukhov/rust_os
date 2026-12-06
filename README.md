@@ -95,6 +95,7 @@ There are no disks yet, so mountable filesystems live in RAM:
 | Type | What it is |
 |------|------------|
 | `tmpfs`, `ramfs` | a fresh, empty, writable tree |
+| `9p` | a host folder shared by QEMU over virtio-9p (see below) |
 | `proc` | read-only virtual files computed on every read: `uptime`, `meminfo`, `version`, `mounts`, `tasks` |
 
 `/proc` is mounted at boot; `/mnt` is an empty directory for experiments.
@@ -113,6 +114,30 @@ was in the directory before, and mounts can be stacked (unmount the top one firs
 `umount` refuses while the shell is inside the mount or another mount is below it, and
 `rm`/`mv` refuse to touch a mount point (`Device or resource busy`). Not supported: bind
 mounts, mount options other than `ro`/`rw`/`remount`, and persistence (RAM only).
+
+### Host folder (9p)
+
+`run.sh` shares `./share` (or `SHARE=/path ./run.sh`; `NO9P=1` disables it) with the
+guest as a virtio-9p device tagged `hostshare`:
+
+```
+/ # mount -t 9p hostshare /mnt     # or: mount -t 9p /mnt
+/ # ls /mnt ; cat /mnt/notes.txt
+/ # echo hi > /mnt/from-guest.txt  # appears in ./share on the host
+/ # mkdir /mnt/d ; mv /mnt/a /mnt/d ; rm -r /mnt/d ; umount /mnt
+```
+The equivalent QEMU options are
+`-fsdev local,id=hostshare,path=DIR,security_model=none -device virtio-9p-pci,fsdev=hostshare,mount_tag=hostshare,disable-modern=on`
+(`disable-modern=on` selects the legacy I/O-port virtio interface the driver uses).
+
+How it works: `src/drivers/virtio.rs` (polled legacy virtio transport) and
+`src/drivers/ninep.rs` (9P2000.L client) talk to QEMU; `src/fs/hostmount.rs` ties it into
+the filesystem. The directory tree (names, modes, sizes) is scanned when you mount - up to
+4096 entries, 12 levels deep, symlinks and special files skipped. File contents are read
+from the host on every access; writes, `touch`, `mkdir`, `rm`, `mv` go to the host first.
+Limits: names added/removed on the host later need `umount` + `mount`; files over 8 MiB
+are refused; `mv` works only inside the same share (`cp` works across filesystems);
+`chmod` on a share changes only the in-guest view; permissions follow the host user running QEMU.
 
 ## Midterm Commander (`mc`)
 
