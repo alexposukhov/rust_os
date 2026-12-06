@@ -10,6 +10,8 @@
 #              SHARE=/some/dir ./run.sh   host folder offered to the guest over
 #                                         virtio-9p (default: ./share, created if
 #                                         missing); in RustOS: mount -t 9p hostshare /mnt
+#              FULLSCREEN=1 ./run.sh      start the QEMU window fullscreen (then use e.g.
+#                                         `gui 1920 1080` to match your monitor)
 #              NO9P=1 ./run.sh            do not attach the 9p device
 #              NONET=1 ./run.sh           do not attach the virtio network card
 set -euo pipefail
@@ -31,6 +33,9 @@ if [ -n "$(find src linker.ld Cargo.toml -newer "$KERNEL" -print -quit)" ]; then
 fi
 
 DISPLAY_ARGS=(-vga std)
+if [ "${FULLSCREEN:-0}" = "1" ]; then
+    DISPLAY_ARGS+=(-full-screen)
+fi
 if [ "${1:-}" = "--headless" ]; then
     DISPLAY_ARGS=(-display none)
     shift
@@ -56,12 +61,14 @@ if [ "${NONET:-0}" != "1" ]; then
     )
 fi
 
+# -machine vmport=on: enables the VMware backdoor so the GUI can use an absolute mouse
 # -vga std     : Bochs VGA, required by the `gui` command
 # -serial stdio: shell also usable from this terminal
 # -no-reboot   : `reboot` exits QEMU instead of looping
 exec qemu-system-x86_64 \
     -kernel "$KERNEL" \
     -m "$MEM" \
+    -machine vmport=on \
     "${DISPLAY_ARGS[@]}" \
     -serial stdio \
     -no-reboot \

@@ -15,11 +15,12 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-// Default mode; override with `gui WIDTH HEIGHT`. QEMU's std VGA has 16 MiB
+// Default mode (fits a normal host window); override with `gui WIDTH HEIGHT`,
+// e.g. `gui 1920 1080` when QEMU runs fullscreen on a big monitor. QEMU's std VGA has 16 MiB
 // of video memory, so W*H*4 must stay under that (1920x1080 = 8.3 MB). The
 // back buffer is the same size and comes from the kernel heap.
-const DEFAULT_WIDTH: usize = 1920;
-const DEFAULT_HEIGHT: usize = 1080;
+const DEFAULT_WIDTH: usize = 1280;
+const DEFAULT_HEIGHT: usize = 720;
 const MAX_PIXELS: usize = 16 * 1024 * 1024 / 4;
 const TITLE_H: i32 = 28;
 const TASKBAR_H: i32 = 28;
@@ -98,31 +99,38 @@ fn taskButtons(screenW: i32) -> [(i32, i32, &'static str, Task); 3] {
     [(108, 72, "FILES", Task::Files), (188, 56, "WEB", Task::Web), (screenW - 216, 72, "EXIT", Task::Exit)]
 }
 
+/// Keeps a window inside the desktop area (above the taskbar): shrinks it if it
+/// is bigger than the area and moves it so no edge (title bar, close button) is off screen.
+fn fitWindow(win: &mut Window, areaW: i32, areaH: i32) {
+    win.w = win.w.min(areaW);
+    win.h = win.h.min(areaH);
+    win.x = win.x.clamp(0, (areaW - win.w).max(0));
+    win.y = win.y.clamp(0, (areaH - win.h).max(0));
+}
+
 fn newFilesWindow(width: usize, height: usize) -> Window {
-    Window {
-        x: 90,
-        y: 40,
-        w: (width as i32 - 130).clamp(300, 760),
-        h: (height as i32 - TASKBAR_H - 70).clamp(240, 520),
+    let (aw, ah) = (width as i32, height as i32 - TASKBAR_H);
+    let mut win = Window {
+        x: 40,
+        y: 30,
+        w: (aw - 80).min(760),
+        h: (ah - 60).min(520),
         title: "FILES",
         lines: &[],
         nav: Some(navigator::Navigator::create()),
         browser: None,
-    }
+    };
+    fitWindow(&mut win, aw, ah);
+    win
 }
 
 fn newBrowserWindow(width: usize, height: usize) -> Window {
-    let w = (width as i32 - 120).clamp(400, 1000);
-    Window {
-        x: 50,
-        y: 30,
-        w,
-        h: (height as i32 - TASKBAR_H - 60).clamp(300, 760),
-        title: "WEB",
-        lines: &[],
-        nav: None,
-        browser: Some(browser::Browser::create(browser::columnsFor(w))),
-    }
+    let (aw, ah) = (width as i32, height as i32 - TASKBAR_H);
+    let mut win = Window { x: 20, y: 10, w: (aw - 40).min(1000), h: (ah - 20).min(760), title: "WEB", lines: &[], nav: None, browser: None };
+    fitWindow(&mut win, aw, ah);
+    // Text columns depend on the final width, so create the browser last.
+    win.browser = Some(browser::Browser::create(browser::columnsFor(win.w)));
+    win
 }
 
 /// Raises the window of a kind if it exists, otherwise opens a new one.
@@ -225,6 +233,12 @@ pub fn run(requested: Option<(usize, usize)>) {
         // File navigator: opens on "/" and is the active window at start.
         newFilesWindow(width, height),
     ];
+    let (areaW, areaH) = (width as i32, height as i32 - TASKBAR_H);
+    for w in windows.iter_mut() {
+        fitWindow(w, areaW, areaH);
+    }
+    let abs = ps2::enableAbsolute();
+    println!("gui: pointer {}", if abs { "absolute (vmmouse): the host cursor is the pointer, no grab needed" } else { "relative PS/2 (click the QEMU window to grab it)" });
     let mut drag: Option<(i32, i32)> = None;
     let mut lastButtons = 0u8;
     let mut lastSeq = u32::MAX;
@@ -301,6 +315,7 @@ pub fn run(requested: Option<(usize, usize)>) {
             }
         }
         if quit {
+            ps2::releaseAbsolute();
             framebuffer::shutdown();
             vga::restoreState(&savedText);
             return;
@@ -312,6 +327,7 @@ pub fn run(requested: Option<(usize, usize)>) {
             if let Some(w) = windows.last_mut() {
                 w.x = mx - ox;
                 w.y = my - oy;
+                fitWindow(w, areaW, areaH); // never drag a window off the screen
             }
         }
         // A browser navigation blocks while the network answers: show "LOADING" first.

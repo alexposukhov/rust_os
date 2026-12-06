@@ -78,6 +78,19 @@ Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 `tree [-d] [-L N] [DIR...]` draws a directory tree (`-d` directories only, `-L N` limits depth)
 and ends with a count of directories and files. Mounted filesystems appear in place.
 
+## GUI display and mouse
+
+* **Resolution:** `gui` defaults to 1280x720 (fits a normal host window). Choose another with
+  `gui WIDTH HEIGHT`, e.g. `gui 1920 1080` for a fullscreen QEMU on a big monitor
+  (`FULLSCREEN=1 ./run.sh` starts QEMU fullscreen). The size must be at least 640x480.
+* **Layout:** window sizes and positions are computed from the actual screen size, and windows
+  can never be dragged (or opened) partly off screen, so title bars and close buttons stay reachable.
+* **Mouse:** the GUI switches QEMU's `vmmouse` to **absolute** mode (`run.sh` passes
+  `-machine vmport=on`). The host cursor position over the QEMU window is then the pointer
+  position: no click-to-grab, no Ctrl+Alt+G, edges and scaled/fullscreen windows work. The
+  `gui` log line says `pointer absolute (vmmouse)`. If that is not available it falls back to
+  relative PS/2 (click inside the window to grab the mouse; Ctrl+Alt+G releases it).
+
 ## GUI file navigator
 
 `gui` opens a **FILES** window on `/`. Click a row to select it; double-click a folder
