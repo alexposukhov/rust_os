@@ -59,6 +59,27 @@ Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 / # gui            # desktop; drag windows with the mouse, Esc/Q to leave
 ```
 
+## Midterm Commander (`mc`)
+
+`mc` opens a two-panel file manager (like Midnight Commander). The left panel starts
+in the shell's current directory, the right one in `/tmp`. The panel with the
+highlighted cursor is active; copy and move go from the active panel to the other one.
+
+| Key | Action |
+|-----|--------|
+| Up / Down / PgUp / PgDn / Home / End | move the cursor |
+| Enter | open a directory (or view a file); `/..` goes up |
+| Backspace | go to the parent directory |
+| Tab, Left / Right | switch the active panel |
+| F3 or `v` | view the file (read-only; Up/Down/PgUp/PgDn/Home/End, Left/Right, `q`/Esc to close) |
+| F5 or `c` | copy the file or directory (recursively) to the other panel, with confirmation |
+| F6 or `m` | move it there, with confirmation |
+| F10 or `q` | quit back to the shell |
+
+Copy and move honour `chmod` permissions (a copy keeps the source's mode). Editing from
+inside `mc` is not implemented yet - use `vi`. F-keys work from the QEMU window and over
+serial (terminal F-keys), and the letter keys always work.
+
 ## Scripting (`rush`, the Rust shell)
 
 `rush` is a bash-like interpreter built into the kernel. `/bin/rush` and `/bin/rsh`
@@ -140,7 +161,9 @@ src/drivers/              serial, vga text, ps2 keyboard+mouse, pci, bga framebu
 src/process/              tasks + cooperative context switch
 src/fs/                   in-memory filesystem
 src/shell/                parser + builtin utilities
+src/tui/                  shared full-screen helpers (frame diffing, key decoding)
 src/editor/               vi-style text editor
+src/commander/            two-panel file manager (mc)
 src/rush/                 script interpreter (control flow, functions, arithmetic)
 src/ui/                   desktop skeleton (windows, taskbar, cursor)
 ```

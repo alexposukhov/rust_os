@@ -118,6 +118,11 @@ impl Fs {
         Some(cur)
     }
 
+    /// Parent directory index (the root is its own parent).
+    pub fn parent(&self, i: usize) -> usize {
+        self.nodes[i].parent
+    }
+
     pub fn alive(&self, i: usize) -> bool {
         i < self.nodes.len() && self.nodes[i].alive
     }

@@ -5,7 +5,7 @@
 use super::{parseNumber, Flow, Io, Shell};
 use crate::drivers::{console, port};
 use crate::fs;
-use crate::{editor, interrupts, memory, process, rush, ui};
+use crate::{commander, editor, interrupts, memory, process, rush, ui};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -86,6 +86,10 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
         }
         "clear" => {
             console::clear();
+            0
+        }
+        "mc" | "commander" => {
+            commander::run(sh.cwd);
             0
         }
         "vi" | "vim" | "edit" => {
@@ -204,7 +208,7 @@ fn cmdHelp(io: &mut Io) -> i32 {
         io,
         "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
-         \x20         vi (vim) gui true false shutdown (halt, poweroff) reboot\n\
+         \x20         vi (vim) mc (commander) gui true false shutdown (halt, poweroff) reboot\n\
          Scripting: rush/rsh FILE, ./script.rsh (needs +x, .rsh and #!/bin/rsh), source, test/[ ],\n\
          \x20         read printf shift local unset break continue return exit\n\
          \x20         if/elif/else/fi  while/until/for ... do ... done  name() { ...; }  $((1+2))  $(cmd)  && || !\n\

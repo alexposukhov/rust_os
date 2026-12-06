@@ -13,39 +13,18 @@
 //!   Insert: typing, Enter, Backspace, Delete, Tab, arrows, Esc
 //!   Ex:     :w [file]  :q  :q!  :wq  :x  :NUMBER
 
-use crate::drivers::ps2::{KEY_DELETE, KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP};
-use crate::drivers::{console, serial, vga};
 use crate::fs;
 use crate::shell::parseNumber;
+use crate::tui::{blankFrame, printable, putText, readKey, Key, Screen, COLS, ROWS};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-const ROWS: usize = 25;
-const COLS: usize = 80;
 const TEXT_ROWS: usize = 23; // row 23 = status bar, row 24 = message / command line
 const ATTR_NORMAL: u16 = 0x07;
 const ATTR_STATUS: u16 = 0x70;
 const ATTR_TILDE: u16 = 0x01;
-const BLANK: u16 = 0x0720;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Key {
-    Char(u8),
-    Esc,
-    Enter,
-    Backspace,
-    Tab,
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    Delete,
-    Other,
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -53,85 +32,6 @@ enum Mode {
     Insert,
     Command,
     Search,
-}
-
-/// Waits briefly for a serial byte (used to tell ESC from an ESC [ A sequence).
-fn waitSerial() -> bool {
-    for _ in 0..20_000 {
-        if serial::hasData() {
-            return true;
-        }
-    }
-    false
-}
-
-fn parseEscape() -> Key {
-    if !waitSerial() {
-        return Key::Esc;
-    }
-    let b = serial::readByte();
-    if b != b'[' && b != b'O' {
-        return Key::Esc;
-    }
-    if !waitSerial() {
-        return Key::Esc;
-    }
-    let code = serial::readByte();
-    let mut key = match code {
-        b'A' => Key::Up,
-        b'B' => Key::Down,
-        b'C' => Key::Right,
-        b'D' => Key::Left,
-        b'H' => Key::Home,
-        b'F' => Key::End,
-        b'3' => Key::Delete,
-        b'1' | b'7' => Key::Home,
-        b'4' | b'8' => Key::End,
-        _ => Key::Other,
-    };
-    if code.is_ascii_digit() && waitSerial() {
-        serial::readByte(); // trailing '~'
-    }
-    if code == b'5' || code == b'6' {
-        key = Key::Other;
-    }
-    key
-}
-
-fn readKey() -> Key {
-    let b = console::readByte();
-    match b {
-        0x1B => parseEscape(),
-        b'\n' => Key::Enter,
-        0x08 | 0x7F => Key::Backspace,
-        b'\t' => Key::Tab,
-        KEY_UP => Key::Up,
-        KEY_DOWN => Key::Down,
-        KEY_LEFT => Key::Left,
-        KEY_RIGHT => Key::Right,
-        KEY_HOME => Key::Home,
-        KEY_END => Key::End,
-        KEY_DELETE => Key::Delete,
-        0x20..=0x7E => Key::Char(b),
-        _ => Key::Other,
-    }
-}
-
-fn printable(b: u8) -> u16 {
-    if (0x20..0x7F).contains(&b) {
-        b as u16
-    } else {
-        b'?' as u16
-    }
-}
-
-fn putText(frame: &mut [u16], row: usize, col: usize, text: &str, attr: u16) {
-    for (i, b) in text.bytes().enumerate() {
-        if col + i >= COLS {
-            break;
-        }
-        frame[row * COLS + col + i] = printable(b) | (attr << 8);
-    }
 }
 
 /// 0 = blank, 1 = word character, 2 = punctuation (for w / b motions).
@@ -173,7 +73,7 @@ struct Editor {
     undo: Vec<(Vec<Vec<u8>>, usize, usize)>,
     search: Vec<u8>,
     quit: bool,
-    prev: Vec<u16>,
+    screen: Screen,
     cwd: usize,
 }
 
@@ -196,7 +96,7 @@ impl Editor {
             undo: Vec::new(),
             search: Vec::new(),
             quit: false,
-            prev: vec![0xFFFF; ROWS * COLS],
+            screen: Screen::new(),
             cwd,
         };
         if let Some(p) = path {
@@ -257,7 +157,7 @@ impl Editor {
 
     fn draw(&mut self) {
         self.scrollIntoView();
-        let mut frame = vec![BLANK; ROWS * COLS];
+        let mut frame = blankFrame();
         for r in 0..TEXT_ROWS {
             let li = self.top + r;
             if li < self.lines.len() {
@@ -296,28 +196,7 @@ impl Editor {
             Mode::Command | Mode::Search => (ROWS - 1, (1 + self.cmd.len()).min(COLS - 1)),
             _ => (self.row - self.top, self.col - self.left),
         };
-        self.present(&frame, cursor);
-    }
-
-    fn present(&mut self, frame: &[u16], cursor: (usize, usize)) {
-        for r in 0..ROWS {
-            let range = r * COLS..(r + 1) * COLS;
-            if frame[range.clone()] == self.prev[range.clone()] {
-                continue;
-            }
-            for c in 0..COLS {
-                let v = frame[r * COLS + c];
-                if v != self.prev[r * COLS + c] {
-                    vga::putCell(r, c, v as u8, (v >> 8) as u8);
-                }
-            }
-            serialRow(r, &frame[range.clone()]);
-            self.prev[range.clone()].copy_from_slice(&frame[range]);
-        }
-        vga::setCursor(cursor.0, cursor.1);
-        for b in format!("\x1b[{};{}H", cursor.0 + 1, cursor.1 + 1).bytes() {
-            serial::writeByte(b);
-        }
+        self.screen.present(&frame, cursor);
     }
 
     // ------------------------------------------------------------ key handling
@@ -699,7 +578,7 @@ impl Editor {
                 self.mode = Mode::Normal;
                 self.col = self.col.saturating_sub(1);
             }
-            Key::Other => {}
+            Key::Other | Key::PageUp | Key::PageDown | Key::F(_) => {}
         }
     }
 
@@ -792,45 +671,14 @@ impl Editor {
     }
 }
 
-/// Sends one screen row to the serial terminal as ANSI.
-fn serialRow(r: usize, cells: &[u16]) {
-    let mut out = format!("\x1b[{};1H", r + 1);
-    let mut last = cells.len();
-    while last > 0 && cells[last - 1] == BLANK {
-        last -= 1;
-    }
-    let mut current = 0xFFFFu16;
-    for &v in &cells[..last] {
-        let attr = v >> 8;
-        if attr != current {
-            out.push_str(match attr {
-                0x70 => "\x1b[7m",
-                0x01 => "\x1b[0;34m",
-                _ => "\x1b[0m",
-            });
-            current = attr;
-        }
-        out.push((v as u8) as char);
-    }
-    out.push_str("\x1b[0m");
-    if last < cells.len() {
-        out.push_str("\x1b[K");
-    }
-    for b in out.bytes() {
-        serial::writeByte(b);
-    }
-}
-
 /// Runs the editor until the user quits. `path` is relative to `cwd`.
 pub fn run(cwd: usize, path: Option<&str>) {
     let mut ed = Editor::open(cwd, path);
-    for b in b"\x1b[2J\x1b[H" {
-        serial::writeByte(*b);
-    }
+    ed.screen.begin();
     while !ed.quit {
         ed.draw();
         let key = readKey();
         ed.handleKey(key);
     }
-    console::clear();
+    ed.screen.finish();
 }

@@ -22,6 +22,7 @@ macro_rules! println {
 }
 
 mod boot;
+mod commander;
 mod drivers;
 mod editor;
 mod fs;
@@ -32,6 +33,7 @@ mod runtime;
 mod rush;
 mod shell;
 mod sync;
+mod tui;
 mod ui;
 
 use core::panic::PanicInfo;

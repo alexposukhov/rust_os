@@ -16,6 +16,10 @@ pub const KEY_RIGHT: u8 = 0x83;
 pub const KEY_HOME: u8 = 0x84;
 pub const KEY_END: u8 = 0x85;
 pub const KEY_DELETE: u8 = 0x86;
+pub const KEY_PGUP: u8 = 0x87;
+pub const KEY_PGDN: u8 = 0x88;
+/// F1..F10 are KEY_F1 .. KEY_F1 + 9.
+pub const KEY_F1: u8 = 0x90;
 
 struct State {
     queue: [u8; QUEUE_SIZE],
@@ -139,6 +143,8 @@ fn keyByte(st: &mut State, sc: u8) {
                 0x47 => KEY_HOME,
                 0x4F => KEY_END,
                 0x53 => KEY_DELETE,
+                0x49 => KEY_PGUP,
+                0x51 => KEY_PGDN,
                 _ => 0,
             };
             if special != 0 {
@@ -163,6 +169,13 @@ fn keyByte(st: &mut State, sc: u8) {
             return;
         }
         _ => {}
+    }
+    if (0x3B..=0x44).contains(&code) {
+        // F1..F10
+        if !release {
+            pushKey(st, KEY_F1 + (code - 0x3B) as u8);
+        }
+        return;
     }
     if release || code >= NORMAL.len() {
         return;
