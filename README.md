@@ -75,6 +75,32 @@ Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 / # gui            # desktop; drag windows with the mouse, Esc/Q to leave
 ```
 
+## Mounting (`mount`, `umount`)
+
+There are no disks yet, so mountable filesystems live in RAM:
+
+| Type | What it is |
+|------|------------|
+| `tmpfs`, `ramfs` | a fresh, empty, writable tree |
+| `proc` | read-only virtual files computed on every read: `uptime`, `meminfo`, `version`, `mounts`, `tasks` |
+
+`/proc` is mounted at boot; `/mnt` is an empty directory for experiments.
+
+```
+/ # mount                                  # list mounts
+/ # mount -t tmpfs scratch /mnt            # new empty filesystem on /mnt
+/ # echo hi > /mnt/a ; ls /mnt
+/ # mount -o remount,ro /mnt              # make it read-only (rw to undo)
+/ # echo x > /mnt/b                        # -> Read-only file system
+/ # umount /mnt                            # contents are discarded
+/ # cat /proc/meminfo ; cat /proc/mounts
+```
+`mount -t TYPE DIR` also works (the type doubles as the source name). Mounting hides what
+was in the directory before, and mounts can be stacked (unmount the top one first).
+`umount` refuses while the shell is inside the mount or another mount is below it, and
+`rm`/`mv` refuse to touch a mount point (`Device or resource busy`). Not supported: bind
+mounts, mount options other than `ro`/`rw`/`remount`, and persistence (RAM only).
+
 ## Midterm Commander (`mc`)
 
 `mc` opens a two-panel file manager (like Midnight Commander). The left panel starts

@@ -2,6 +2,8 @@
 //! Design decision: indices instead of pointers keep it safe Rust and make
 //! deletion trivial (slots are recycled). Node 0 is always the root.
 
+mod mount;
+
 use crate::sync::Global;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,6 +13,9 @@ const DEFAULT_DIR_MODE: u16 = 0o755;
 const DEFAULT_FILE_MODE: u16 = 0o644;
 
 struct Node {
+    /// Non-zero for virtual files of a `proc` mount: the content is generated
+    /// on every read (see `Fs::generate` in mount.rs) instead of stored.
+    generator: u8,
     /// rwx bits for user/group/owner (0o777). Design decision: there is a
     /// single user, who owns everything, so only the *owner* bits (0o700) are
     /// enforced; group/other bits are stored and shown for compatibility.
@@ -25,9 +30,11 @@ struct Node {
 
 pub struct Fs {
     nodes: Vec<Node>,
+    /// Active mounts in mount order (later entries shadow earlier ones).
+    mounts: Vec<mount::Mount>,
 }
 
-static FS: Global<Fs> = Global::new(Fs { nodes: Vec::new() });
+static FS: Global<Fs> = Global::new(Fs { nodes: Vec::new(), mounts: Vec::new() });
 
 /// Demo script installed as /home/demo.rsh (shows the rush features).
 const DEMO_SCRIPT: &str = r#"#!/bin/rsh
@@ -69,6 +76,7 @@ pub fn instance() -> &'static mut Fs {
 pub fn init() {
     let fs = instance();
     fs.nodes.push(Node {
+        generator: 0,
         mode: DEFAULT_DIR_MODE,
         name: String::new(),
         parent: 0,
@@ -77,7 +85,7 @@ pub fn init() {
         data: Vec::new(),
         alive: true,
     });
-    for dir in ["/bin", "/etc", "/tmp", "/home"] {
+    for dir in ["/bin", "/etc", "/tmp", "/home", "/proc", "/mnt"] {
         let _ = fs.makeDir(dir, 0);
     }
     let _ = fs.writeFile("/etc/hostname", 0, b"rustos\n", false);
@@ -103,6 +111,11 @@ pub fn init() {
             fs.setMode(i, 0o755);
         }
     }
+    // Like a Linux init: /proc is a virtual filesystem mounted at boot.
+    // /mnt is an empty directory for `mount -t tmpfs ...` experiments.
+    if let Some(p) = fs.resolve("/proc", 0) {
+        let _ = fs.mount("proc", "proc", p, true);
+    }
 }
 
 impl Fs {
@@ -116,7 +129,9 @@ impl Fs {
                     if !self.nodes[cur].isDir {
                         return None;
                     }
-                    cur = *self.nodes[cur].children.iter().find(|&&c| self.nodes[c].name == name)?;
+                    let child = *self.nodes[cur].children.iter().find(|&&c| self.nodes[c].name == name)?;
+                    // Crossing a mount point lands on the mounted filesystem's root.
+                    cur = self.followMount(child);
                 }
             }
         }
@@ -142,6 +157,13 @@ impl Fs {
 
     pub fn setMode(&mut self, i: usize, mode: u16) {
         self.nodes[i].mode = mode & 0o777;
+    }
+
+    /// chmod for users: refuses on a read-only mount.
+    pub fn changeMode(&mut self, i: usize, mode: u16) -> Result<(), &'static str> {
+        self.checkWritable(i)?;
+        self.setMode(i, mode);
+        Ok(())
     }
 
     /// ls -l style string, e.g. "drwxr-xr-x".
@@ -176,8 +198,9 @@ impl Fs {
         self.nodes[i].data.len()
     }
 
+    /// Children of a directory; mount points show up as the mounted filesystem's root.
     pub fn list(&self, i: usize) -> Vec<usize> {
-        let mut v = self.nodes[i].children.clone();
+        let mut v: Vec<usize> = self.nodes[i].children.iter().map(|&c| self.followMount(c)).collect();
         v.sort_by(|a, b| self.nodes[*a].name.cmp(&self.nodes[*b].name));
         v
     }
@@ -218,10 +241,10 @@ impl Fs {
         Ok((parent, String::from(name)))
     }
 
-    fn addNode(&mut self, parent: usize, name: String, isDir: bool) -> usize {
-        let mode = if isDir { DEFAULT_DIR_MODE } else { DEFAULT_FILE_MODE };
-        let node = Node { mode, name, parent, isDir, children: Vec::new(), data: Vec::new(), alive: true };
-        let idx = match self.nodes.iter().position(|n| !n.alive) {
+    /// Allocates a node slot without linking it into any directory.
+    fn newDetached(&mut self, parent: usize, name: String, isDir: bool, mode: u16) -> usize {
+        let node = Node { generator: 0, mode, name, parent, isDir, children: Vec::new(), data: Vec::new(), alive: true };
+        match self.nodes.iter().position(|n| !n.alive) {
             Some(slot) => {
                 self.nodes[slot] = node;
                 slot
@@ -230,7 +253,12 @@ impl Fs {
                 self.nodes.push(node);
                 self.nodes.len() - 1
             }
-        };
+        }
+    }
+
+    fn addNode(&mut self, parent: usize, name: String, isDir: bool) -> usize {
+        let mode = if isDir { DEFAULT_DIR_MODE } else { DEFAULT_FILE_MODE };
+        let idx = self.newDetached(parent, name, isDir, mode);
         self.nodes[parent].children.push(idx);
         idx
     }
@@ -247,6 +275,7 @@ impl Fs {
         if self.nodes[parent].mode & 0o200 == 0 {
             return Err("Permission denied");
         }
+        self.checkWritable(parent)?;
         Ok(self.addNode(parent, name, true))
     }
 
@@ -260,6 +289,7 @@ impl Fs {
                 if self.nodes[parent].mode & 0o200 == 0 {
                     return Err("Permission denied");
                 }
+                self.checkWritable(parent)?;
                 Ok(self.addNode(parent, name, false))
             }
         }
@@ -270,6 +300,7 @@ impl Fs {
         if self.nodes[i].mode & 0o200 == 0 {
             return Err("Permission denied");
         }
+        self.checkWritable(i)?;
         if !append {
             self.nodes[i].data.clear();
         }
@@ -284,6 +315,9 @@ impl Fs {
         }
         if self.nodes[i].mode & 0o400 == 0 {
             return Err("Permission denied");
+        }
+        if self.nodes[i].generator != 0 {
+            return Ok(self.generate(self.nodes[i].generator));
         }
         Ok(self.nodes[i].data.clone())
     }
@@ -307,6 +341,10 @@ impl Fs {
         let parent = self.nodes[i].parent;
         if self.nodes[parent].mode & 0o200 == 0 {
             return Err("Permission denied");
+        }
+        self.checkWritable(parent)?;
+        if self.hasMountWithin(i) {
+            return Err("Device or resource busy"); // a mount point or mount root is in the way
         }
         self.nodes[parent].children.retain(|&c| c != i);
         self.killRecursive(i);
@@ -337,6 +375,11 @@ impl Fs {
         let oldParent = self.nodes[i].parent;
         if self.nodes[oldParent].mode & 0o200 == 0 || self.nodes[newParent].mode & 0o200 == 0 {
             return Err("Permission denied");
+        }
+        self.checkWritable(oldParent)?;
+        self.checkWritable(newParent)?;
+        if self.hasMountWithin(i) {
+            return Err("Device or resource busy");
         }
         self.nodes[oldParent].children.retain(|&c| c != i);
         self.nodes[i].parent = newParent;

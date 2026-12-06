@@ -49,6 +49,8 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
         "rm" => cmdRm(sh, args),
         "touch" => cmdTouch(sh, args),
         "chmod" => cmdChmod(sh, args),
+        "mount" => cmdMount(sh, args, io),
+        "umount" => cmdUmount(sh, args),
         "cp" => cmdCp(sh, args),
         "mv" => cmdMv(sh, args),
         "head" => cmdHeadTail(sh, args, io, true),
@@ -206,7 +208,7 @@ fn splitLines(data: &[u8]) -> Vec<&[u8]> {
 fn cmdHelp(io: &mut Io) -> i32 {
     emit(
         io,
-        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod cp mv head tail wc grep\n\
+        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod mount umount cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
          \x20         vi (vim) mc (commander) gui true false shutdown (halt, poweroff) reboot\n\
          Scripting: rush/rsh FILE, ./script.rsh (needs +x, .rsh and #!/bin/rsh), source, test/[ ],\n\
@@ -972,13 +974,176 @@ fn cmdChmod(sh: &Shell, args: &[String]) -> i32 {
         let targets = if recursive { f.subtree(root) } else { alloc::vec![root] };
         for i in targets {
             match applyMode(spec, f.mode(i), f.isDir(i)) {
-                Some(m) => f.setMode(i, m),
+                Some(m) => {
+                    if let Err(e) = f.changeMode(i, m) {
+                        println!("chmod: {}: {}", path, e);
+                        return 1;
+                    }
+                }
                 None => {
                     println!("chmod: invalid mode: '{}'", spec);
                     return 1;
                 }
             }
         }
+    }
+    status
+}
+
+/// `mount` lists mounts; `mount -t TYPE [-o ro,rw] SOURCE DIR` mounts a filesystem;
+/// `mount -o remount,ro|rw DIR` changes a mount. Types: tmpfs, ramfs, proc.
+fn cmdMount(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
+    let mut fstype: Option<String> = None;
+    let mut readOnly: Option<bool> = None;
+    let mut remount = false;
+    let mut ops: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-t" => {
+                match args.get(i + 1) {
+                    Some(t) => fstype = Some(t.clone()),
+                    None => {
+                        println!("mount: -t needs a filesystem type");
+                        return 1;
+                    }
+                }
+                i += 2;
+            }
+            "-o" => {
+                let list = match args.get(i + 1) {
+                    Some(l) => l,
+                    None => {
+                        println!("mount: -o needs a list of options");
+                        return 1;
+                    }
+                };
+                for o in list.split(',') {
+                    match o {
+                        "ro" => readOnly = Some(true),
+                        "rw" => readOnly = Some(false),
+                        "remount" => remount = true,
+                        "defaults" | "" => {}
+                        other => {
+                            println!("mount: unknown option '{}' (supported: ro, rw, remount)", other);
+                            return 1;
+                        }
+                    }
+                }
+                i += 2;
+            }
+            "-r" => {
+                readOnly = Some(true);
+                i += 1;
+            }
+            "-w" => {
+                readOnly = Some(false);
+                i += 1;
+            }
+            a if a.starts_with('-') && a.len() > 1 => {
+                println!("mount: unknown flag '{}'", a);
+                return 1;
+            }
+            _ => {
+                ops.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    let f = fs::instance();
+    if ops.is_empty() && !remount {
+        for (source, path, ty, ro) in f.mountList() {
+            if fstype.as_deref().map_or(true, |t| t == ty) {
+                emit(io, &format!("{} on {} type {} ({})\n", source, path, ty, if ro { "ro" } else { "rw" }));
+            }
+        }
+        return 0;
+    }
+    if remount {
+        let dir = match ops.last() {
+            Some(d) => d,
+            None => {
+                println!("mount: usage: mount -o remount,ro|rw DIR");
+                return 1;
+            }
+        };
+        return match f.resolve(dir, sh.cwd) {
+            None => {
+                println!("mount: {}: mount point does not exist", dir);
+                1
+            }
+            Some(root) => match f.setReadOnly(root, readOnly.unwrap_or(false)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    println!("mount: {}: {}", dir, e);
+                    1
+                }
+            },
+        };
+    }
+    let ty = match fstype {
+        Some(t) => t,
+        None => {
+            println!("mount: filesystem type required: mount -t tmpfs|ramfs|proc [SOURCE] DIR");
+            return 1;
+        }
+    };
+    let (source, dir) = match ops.len() {
+        1 => (ty.clone(), ops[0].clone()),
+        2 => (ops[0].clone(), ops[1].clone()),
+        _ => {
+            println!("mount: usage: mount -t TYPE [-o ro,rw] [SOURCE] DIR");
+            return 1;
+        }
+    };
+    let point = match f.resolve(&dir, sh.cwd) {
+        Some(p) => p,
+        None => {
+            println!("mount: {}: mount point does not exist", dir);
+            return 1;
+        }
+    };
+    match f.mount(&ty, &source, point, readOnly.unwrap_or(false)) {
+        Ok(_) => 0,
+        Err(e) => {
+            println!("mount: {}: {}", dir, e);
+            1
+        }
+    }
+}
+
+fn cmdUmount(sh: &mut Shell, args: &[String]) -> i32 {
+    let (_, dirs) = splitFlags(args);
+    if dirs.is_empty() {
+        println!("umount: usage: umount DIR...");
+        return 1;
+    }
+    let f = fs::instance();
+    let mut status = 0;
+    for d in &dirs {
+        match f.resolve(d, sh.cwd) {
+            None => {
+                println!("umount: {}: no such directory", d);
+                status = 1;
+            }
+            Some(i) if !f.isMountRoot(i) => {
+                println!("umount: {}: not mounted", d);
+                status = 1;
+            }
+            Some(i) if f.isDescendant(sh.cwd, i) => {
+                println!("umount: {}: target is busy (the shell is inside it)", d);
+                status = 1;
+            }
+            Some(i) => {
+                if let Err(e) = f.unmount(i) {
+                    println!("umount: {}: {}", d, e);
+                    status = 1;
+                }
+            }
+        }
+    }
+    if !f.alive(sh.cwd) {
+        sh.cwd = 0;
     }
     status
 }
