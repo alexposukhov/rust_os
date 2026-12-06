@@ -233,6 +233,33 @@ pub fn popKey() -> Option<u8> {
     result
 }
 
+/// Removes a pending Ctrl-C (0x03) from the key queue; true if there was one.
+pub fn takeInterrupt() -> bool {
+    let was = interrupts::disable();
+    let st = STATE.get();
+    let mut kept = [0u8; QUEUE_SIZE];
+    let mut n = 0;
+    let mut found = false;
+    let mut i = st.head;
+    while i != st.tail {
+        let c = st.queue[i];
+        if c == 0x03 && !found {
+            found = true;
+        } else {
+            kept[n] = c;
+            n += 1;
+        }
+        i = (i + 1) % QUEUE_SIZE;
+    }
+    if found {
+        st.queue = kept;
+        st.head = 0;
+        st.tail = n;
+    }
+    interrupts::restore(was);
+    found
+}
+
 pub fn setMouseBounds(w: i32, h: i32) {
     let was = interrupts::disable();
     let st = STATE.get();

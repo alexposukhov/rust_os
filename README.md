@@ -59,6 +59,44 @@ Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 / # gui            # desktop; drag windows with the mouse, Esc/Q to leave
 ```
 
+## Scripting (`rush`, the Rust shell)
+
+`rush` is a bash-like interpreter built into the kernel. `/bin/rush` and `/bin/rsh`
+exist as entries in the ramfs and map to it. A script is run directly when **all** of
+these hold: the file ends in `.rsh`, its first line starts with `#!/bin/rsh`
+(`#!/bin/rush` also works), and it has the execute bit (`chmod +x`).
+
+```
+/ # cd /home
+/home # ./demo.rsh Alice            # a ready-made example script
+/home # vi hello.rsh                # write your own, then:
+/home # chmod +x hello.rsh
+/home # ./hello.rsh one two         # or:  rush hello.rsh one two
+/home # rush -c 'for i in 1 2 3; do echo $i; done'
+```
+
+Example script:
+```sh
+#!/bin/rsh
+name=${1:-world}
+square() { echo $(($1 * $1)); }
+for n in 1 2 3; do
+    if [ $n -ne 2 ]; then echo "$name: $n squared is $(square $n)"; fi
+done
+```
+
+Supported: comments, variables, `$1..$9 $# $@ $* $?`, `${V:-default}`, `${#V}`,
+`$(cmd)`, `$((expr))` (`+ - * / %`, comparisons, `&& || !`), pipes and redirection,
+`;`, `&&`, `||`, `!`, `if/elif/else/fi`, `while/until/for ... do ... done`,
+functions (`name() { ... }`, `local`, `return`), `break/continue`, `exit`,
+`test`/`[ ]` (`-e -f -d -r -w -x -s -z -n`, `= != -eq -ne -lt -le -gt -ge`),
+`read [-p prompt] VAR`, `printf`, `shift`, `source`, `unset`, `echo -e`.
+The same interpreter handles the interactive prompt, so one-line loops work there too.
+Ctrl-C stops a running loop.
+
+Not supported: `case`, here-documents, arrays, redirection on `done`/`fi`/`}`,
+quoted strings spanning several lines, background jobs (`&`).
+
 ## Permissions (`chmod`)
 
 Every file/directory has rwx bits shown by `ls -l`. Files default to `rw-r--r--`,
@@ -103,6 +141,7 @@ src/process/              tasks + cooperative context switch
 src/fs/                   in-memory filesystem
 src/shell/                parser + builtin utilities
 src/editor/               vi-style text editor
+src/rush/                 script interpreter (control flow, functions, arithmetic)
 src/ui/                   desktop skeleton (windows, taskbar, cursor)
 ```
 

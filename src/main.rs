@@ -29,6 +29,7 @@ mod interrupts;
 mod memory;
 mod process;
 mod runtime;
+mod rush;
 mod shell;
 mod sync;
 mod ui;

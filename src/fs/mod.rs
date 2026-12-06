@@ -29,6 +29,39 @@ pub struct Fs {
 
 static FS: Global<Fs> = Global::new(Fs { nodes: Vec::new() });
 
+/// Demo script installed as /home/demo.rsh (shows the rush features).
+const DEMO_SCRIPT: &str = r#"#!/bin/rsh
+# rush demo. Try:  cd /home ; ./demo.rsh Alice
+name=${1:-world}
+
+greet() {
+    local who=$1
+    echo "Hello, $who! (function got $# argument)"
+}
+greet "$name"
+
+total=0
+for word in alpha beta gamma; do
+    total=$((total + 1))
+    echo "$total: $word"
+done
+
+i=3
+while [ $i -gt 0 ]; do
+    echo "countdown $i"
+    i=$((i - 1))
+done
+
+if [ -d /tmp ] && [ ! -f /tmp/nothing ]; then
+    echo "/tmp exists"
+else
+    echo "no /tmp"
+fi
+
+lines=$(seq 5 | wc -l)
+echo "seq printed $lines lines, status of last command: $?"
+"#;
+
 pub fn instance() -> &'static mut Fs {
     FS.get()
 }
@@ -55,6 +88,16 @@ pub fn init() {
         b"This is an in-memory filesystem.\nTry: echo hi > /tmp/a; cat /tmp/a | grep h\n",
         false,
     );
+    // /bin/rush and /bin/rsh stand for the built-in script interpreter (the
+    // shell maps these names to it); demo.rsh is a runnable example script.
+    let _ = fs.writeFile("/bin/rush", 0, b"#!rustos-builtin rush\n", false);
+    let _ = fs.writeFile("/bin/rsh", 0, b"#!rustos-builtin rush\n", false);
+    let _ = fs.writeFile("/home/demo.rsh", 0, DEMO_SCRIPT.as_bytes(), false);
+    for path in ["/bin/rush", "/bin/rsh", "/home/demo.rsh"] {
+        if let Some(i) = fs.resolve(path, 0) {
+            fs.setMode(i, 0o755);
+        }
+    }
 }
 
 impl Fs {

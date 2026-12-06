@@ -36,6 +36,15 @@ pub fn clear() {
     vga::clear();
 }
 
+/// Non-blocking check for Ctrl-C, used by long-running script loops.
+/// (Other serial bytes typed while a loop runs are discarded.)
+pub fn interrupted() -> bool {
+    if ps2::takeInterrupt() {
+        return true;
+    }
+    serial::hasData() && serial::readByte() == 0x03
+}
+
 /// Blocks until a byte arrives from the PS/2 keyboard or the serial port.
 /// While waiting it lets other tasks run, then sleeps until the next IRQ.
 pub fn readByte() -> u8 {

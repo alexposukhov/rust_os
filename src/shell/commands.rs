@@ -2,17 +2,39 @@
 //! Signature: they read `io.input` when piped, append to `io.out`, and
 //! report errors directly on the console (like stderr).
 
-use super::{parseNumber, Io, Shell};
+use super::{parseNumber, Flow, Io, Shell};
 use crate::drivers::{console, port};
 use crate::fs;
-use crate::{editor, interrupts, memory, process, ui};
+use crate::{editor, interrupts, memory, process, rush, ui};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Dispatches one command. `args` is never empty (the parser guarantees it).
 pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
+    // Shell functions take precedence over builtins, as in bash.
+    if let Some(body) = sh.findFunction(args[0].as_str()) {
+        let params = args[1..].to_vec();
+        return withOutput(sh, io, |sh| rush::callFunction(sh, &body, &params));
+    }
     match args[0].as_str() {
+        ":" => 0,
+        "rush" | "rsh" | "/bin/rush" | "/bin/rsh" => cmdRush(sh, args, io),
+        "test" | "[" => cmdTest(sh, args),
+        "read" => cmdRead(sh, args, io),
+        "shift" => cmdShift(sh, args),
+        "local" => cmdLocal(sh, args),
+        "unset" => {
+            for a in &args[1..] {
+                sh.unsetVar(a);
+            }
+            0
+        }
+        "break" | "continue" => cmdBreak(sh, args),
+        "return" => cmdReturn(sh, args),
+        "exit" => cmdExit(sh, args),
+        "source" | "." => cmdSource(sh, args),
+        "printf" => cmdPrintf(args, io),
         "help" => cmdHelp(io),
         "echo" => cmdEcho(args, io),
         "pwd" => {
@@ -86,10 +108,6 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
         }
         "true" => 0,
         "false" => 1,
-        "exit" => {
-            println!("exit: this is the only shell; use 'shutdown' to power off");
-            1
-        }
         "shutdown" | "halt" | "poweroff" => {
             // `shutdown -r` behaves like reboot, as in BusyBox.
             if args[1..].iter().any(|a| a.as_str() == "-r") {
@@ -99,10 +117,13 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
             }
         }
         "reboot" => reboot(),
-        other => {
-            println!("sh: {}: not found", other);
-            127
-        }
+        other => match tryExecuteFile(sh, args, io) {
+            Some(code) => code,
+            None => {
+                println!("sh: {}: not found", other);
+                127
+            }
+        },
     }
 }
 
@@ -184,23 +205,475 @@ fn cmdHelp(io: &mut Io) -> i32 {
         "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
          \x20         vi (vim) gui true false shutdown (halt, poweroff) reboot\n\
+         Scripting: rush/rsh FILE, ./script.rsh (needs +x, .rsh and #!/bin/rsh), source, test/[ ],\n\
+         \x20         read printf shift local unset break continue return exit\n\
+         \x20         if/elif/else/fi  while/until/for ... do ... done  name() { ...; }  $((1+2))  $(cmd)  && || !\n\
          Syntax:   cmd1 | cmd2   cmd > file   cmd >> file   cmd < file   a; b   VAR=x   $VAR   $?\n\
          Quoting:  'literal'  \"with $VAR\"   Line editing: Backspace, Ctrl-C, Ctrl-L\n",
     );
     0
 }
 
+/// Expands \n \t \r \\ \" in `echo -e` text.
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn cmdEcho(args: &[String], io: &mut Io) -> i32 {
     let mut start = 1;
     let mut newline = true;
-    if args.len() > 1 && args[1].as_str() == "-n" {
-        newline = false;
-        start = 2;
+    let mut escapes = false;
+    while start < args.len() {
+        let a = args[start].as_str();
+        if a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+            for c in a[1..].chars() {
+                match c {
+                    'n' => newline = false,
+                    'e' => escapes = true,
+                    _ => escapes = false,
+                }
+            }
+            start += 1;
+        } else {
+            break;
+        }
     }
-    emit(io, &args[start..].join(" "));
+    let text = args[start..].join(" ");
+    if escapes {
+        emit(io, &unescape(&text));
+    } else {
+        emit(io, &text);
+    }
     if newline {
         emit(io, "\n");
     }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Scripting builtins (used by rush scripts and the interactive prompt)
+// ---------------------------------------------------------------------------
+
+/// Runs `f`; when this stage's output is piped/redirected its output is
+/// collected into `io.out`, otherwise it streams straight to the console.
+fn withOutput(sh: &mut Shell, io: &mut Io, f: impl FnOnce(&mut Shell) -> i32) -> i32 {
+    if !io.capture {
+        return f(sh);
+    }
+    let saved = sh.capture.replace(Vec::new());
+    let code = f(sh);
+    let out = core::mem::replace(&mut sh.capture, saved).unwrap_or_default();
+    io.out.extend(out);
+    code
+}
+
+fn parseInt(s: &str) -> Option<i64> {
+    let t = s.trim();
+    let (neg, digits) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut n: i64 = 0;
+    for c in digits.chars() {
+        n = n.checked_mul(10)?.checked_add(c.to_digit(10)? as i64)?;
+    }
+    Some(if neg { -n } else { n })
+}
+
+fn testUnary(sh: &Shell, op: &str, s: &str) -> Result<bool, &'static str> {
+    match op {
+        "-z" => Ok(s.is_empty()),
+        "-n" => Ok(!s.is_empty()),
+        "-e" | "-f" | "-d" | "-r" | "-w" | "-x" | "-s" => {
+            if s.is_empty() {
+                return Ok(false);
+            }
+            let f = fs::instance();
+            Ok(match f.resolve(s, sh.cwd) {
+                None => false,
+                Some(i) => match op {
+                    "-e" => true,
+                    "-f" => !f.isDir(i),
+                    "-d" => f.isDir(i),
+                    "-r" => f.mode(i) & 0o400 != 0,
+                    "-w" => f.mode(i) & 0o200 != 0,
+                    "-x" => f.mode(i) & 0o100 != 0,
+                    _ => f.size(i) > 0,
+                },
+            })
+        }
+        _ => Err("unknown unary operator"),
+    }
+}
+
+fn testBinary(l: &str, op: &str, r: &str) -> Result<bool, &'static str> {
+    match op {
+        "=" | "==" => Ok(l == r),
+        "!=" => Ok(l != r),
+        "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+            let a = parseInt(l).ok_or("integer expression expected")?;
+            let b = parseInt(r).ok_or("integer expression expected")?;
+            Ok(match op {
+                "-eq" => a == b,
+                "-ne" => a != b,
+                "-lt" => a < b,
+                "-le" => a <= b,
+                "-gt" => a > b,
+                _ => a >= b,
+            })
+        }
+        _ => Err("unknown binary operator"),
+    }
+}
+
+fn evalTest(sh: &Shell, a: &[&str]) -> Result<bool, &'static str> {
+    match a.len() {
+        0 => Ok(false),
+        1 => Ok(!a[0].is_empty()),
+        2 => {
+            if a[0] == "!" {
+                Ok(a[1].is_empty())
+            } else {
+                testUnary(sh, a[0], a[1])
+            }
+        }
+        3 => {
+            if a[0] == "!" {
+                evalTest(sh, &a[1..]).map(|b| !b)
+            } else {
+                testBinary(a[0], a[1], a[2])
+            }
+        }
+        _ => {
+            if a[0] == "!" {
+                evalTest(sh, &a[1..]).map(|b| !b)
+            } else {
+                Err("too many arguments")
+            }
+        }
+    }
+}
+
+/// `test EXPR` / `[ EXPR ]`: -e -f -d -r -w -x -s -z -n, = == !=, -eq -ne -lt -le -gt -ge, `!`.
+fn cmdTest(sh: &Shell, args: &[String]) -> i32 {
+    let mut a: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
+    if args[0].as_str() == "[" {
+        if a.last() != Some(&"]") {
+            println!("[: missing ']'");
+            return 2;
+        }
+        a.pop();
+    }
+    match evalTest(sh, &a) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            println!("test: {}", e);
+            2
+        }
+    }
+}
+
+fn cmdRead(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
+    let mut i = 1;
+    let mut prompt = String::new();
+    if args.get(1).map(|s| s.as_str()) == Some("-p") {
+        prompt = args.get(2).cloned().unwrap_or_default();
+        i = 3;
+    }
+    let names: Vec<&str> = if i < args.len() { args[i..].iter().map(|s| s.as_str()).collect() } else { alloc::vec!["REPLY"] };
+    let line = if io.hasInput {
+        if io.input.is_empty() {
+            return 1;
+        }
+        let end = io.input.iter().position(|&b| b == b'\n').unwrap_or(io.input.len());
+        let text = String::from_utf8_lossy(&io.input[..end]).into_owned();
+        let skip = (end + 1).min(io.input.len());
+        io.input.drain(..skip);
+        text
+    } else {
+        print!("{}", prompt);
+        super::readLine()
+    };
+    let mut rest = line.as_str();
+    for (n, name) in names.iter().enumerate() {
+        if n + 1 == names.len() {
+            sh.setVar(name, rest.trim());
+        } else {
+            let t = rest.trim_start();
+            let end = t.find(char::is_whitespace).unwrap_or(t.len());
+            sh.setVar(name, &t[..end]);
+            rest = &t[end..];
+        }
+    }
+    0
+}
+
+fn cmdShift(sh: &mut Shell, args: &[String]) -> i32 {
+    let n = args.get(1).and_then(|a| parseNumber(a)).unwrap_or(1);
+    if n > sh.params.len() {
+        return 1;
+    }
+    sh.params.drain(..n);
+    0
+}
+
+fn cmdLocal(sh: &mut Shell, args: &[String]) -> i32 {
+    if sh.callDepth == 0 {
+        println!("local: can only be used in a function");
+        return 1;
+    }
+    for a in &args[1..] {
+        let (name, value) = match a.find('=') {
+            Some(p) => (&a[..p], Some(&a[p + 1..])),
+            None => (a.as_str(), None),
+        };
+        let old = sh.getVar(name).map(String::from);
+        if let Some(frame) = sh.locals.last_mut() {
+            frame.push((String::from(name), old));
+        }
+        sh.setVar(name, value.unwrap_or(""));
+    }
+    0
+}
+
+fn cmdBreak(sh: &mut Shell, args: &[String]) -> i32 {
+    if sh.loopDepth == 0 {
+        println!("{}: only meaningful in a loop", args[0]);
+        return 1;
+    }
+    let n = args.get(1).and_then(|a| parseNumber(a)).unwrap_or(1).max(1) as u32;
+    sh.flow = if args[0].as_str() == "break" { Flow::Break(n) } else { Flow::Continue(n) };
+    0
+}
+
+fn cmdReturn(sh: &mut Shell, args: &[String]) -> i32 {
+    if sh.callDepth == 0 && sh.scriptDepth == 0 {
+        println!("return: can only return from a function or script");
+        return 2;
+    }
+    sh.flow = Flow::Return;
+    args.get(1).and_then(|a| parseNumber(a)).map(|n| n as i32).unwrap_or(sh.status)
+}
+
+fn cmdExit(sh: &mut Shell, args: &[String]) -> i32 {
+    if sh.scriptDepth == 0 {
+        println!("exit: this is the only shell; use 'shutdown' to power off");
+        return 1;
+    }
+    sh.flow = Flow::Exit;
+    args.get(1).and_then(|a| parseNumber(a)).map(|n| n as i32).unwrap_or(sh.status)
+}
+
+fn cmdSource(sh: &mut Shell, args: &[String]) -> i32 {
+    let path = match args.get(1) {
+        Some(p) => p,
+        None => {
+            println!("source: usage: source FILE [ARGS...]");
+            return 2;
+        }
+    };
+    match fs::instance().readFile(path, sh.cwd) {
+        Ok(data) => {
+            let text = String::from_utf8_lossy(&data).into_owned();
+            rush::runScript(sh, &text, path, &args[2..])
+        }
+        Err(e) => {
+            println!("source: {}: {}", path, e);
+            1
+        }
+    }
+}
+
+/// `rush SCRIPT [ARGS...]` or `rush -c 'COMMANDS' [NAME [ARGS...]]`.
+fn cmdRush(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
+    if args.len() < 2 {
+        println!("usage: rush SCRIPT [ARGS...]   |   rush -c 'COMMANDS' [NAME [ARGS...]]");
+        return 2;
+    }
+    if args[1].as_str() == "-c" {
+        let text = match args.get(2) {
+            Some(t) => t.clone(),
+            None => {
+                println!("rush: -c needs an argument");
+                return 2;
+            }
+        };
+        let name = args.get(3).cloned().unwrap_or_else(|| String::from("rush"));
+        let rest: Vec<String> = if args.len() > 4 { args[4..].to_vec() } else { Vec::new() };
+        return withOutput(sh, io, |sh| rush::runScript(sh, &text, &name, &rest));
+    }
+    let path = args[1].clone();
+    let data = match fs::instance().readFile(&path, sh.cwd) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("rush: {}: {}", path, e);
+            return 127;
+        }
+    };
+    let text = String::from_utf8_lossy(&data).into_owned();
+    let rest = args[2..].to_vec();
+    withOutput(sh, io, |sh| rush::runScript(sh, &text, &path, &rest))
+}
+
+/// Direct execution (`./x.rsh`, `x.rsh`, or a name found in $PATH): the file must be
+/// executable, end in `.rsh` and start with `#!/bin/rsh` (or `#!/bin/rush`).
+/// Returns None when no such file exists.
+fn tryExecuteFile(sh: &mut Shell, args: &[String], io: &mut Io) -> Option<i32> {
+    let name = args[0].as_str();
+    let f = fs::instance();
+    let mut candidates: Vec<String> = Vec::new();
+    if name.contains('/') {
+        candidates.push(String::from(name));
+    } else {
+        for dir in sh.getVar("PATH").unwrap_or("/bin").split(':') {
+            candidates.push(alloc::format!("{}/{}", dir.trim_end_matches('/'), name));
+        }
+        if name.ends_with(".rsh") {
+            candidates.push(String::from(name));
+        }
+    }
+    let path = candidates
+        .into_iter()
+        .find(|c| matches!(f.resolve(c, sh.cwd), Some(i) if !f.isDir(i)))?;
+    let node = f.resolve(&path, sh.cwd)?;
+    if f.mode(node) & 0o100 == 0 {
+        println!("sh: {}: Permission denied (chmod +x to make it executable)", name);
+        return Some(126);
+    }
+    let data = match f.readFile(&path, sh.cwd) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("sh: {}: {}", name, e);
+            return Some(126);
+        }
+    };
+    let text = String::from_utf8_lossy(&data).into_owned();
+    let first = text.lines().next().unwrap_or("").trim_end();
+    let shebangOk = first == "#!/bin/rsh"
+        || first == "#!/bin/rush"
+        || first.starts_with("#!/bin/rsh ")
+        || first.starts_with("#!/bin/rush ");
+    if !path.ends_with(".rsh") || !shebangOk {
+        println!("sh: {}: cannot execute: needs a .rsh extension and a '#!/bin/rsh' first line", name);
+        return Some(126);
+    }
+    let rest = args[1..].to_vec();
+    Some(withOutput(sh, io, |sh| rush::runScript(sh, &text, name, &rest)))
+}
+
+/// printf FORMAT [ARGS...]: %s %d %i %x %X %o %c %% with width/-/0 flags and
+/// \n \t \r \\ escapes. The format is reused while arguments remain.
+fn cmdPrintf(args: &[String], io: &mut Io) -> i32 {
+    if args.len() < 2 {
+        println!("printf: usage: printf FORMAT [ARGS...]");
+        return 1;
+    }
+    let fmt: Vec<char> = args[1].chars().collect();
+    let vals = &args[2..];
+    let mut vi = 0;
+    let mut out = String::new();
+    loop {
+        let startVi = vi;
+        let mut i = 0;
+        while i < fmt.len() {
+            let c = fmt[i];
+            if c == '\\' && i + 1 < fmt.len() {
+                i += 1;
+                match fmt[i] {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if c != '%' || i + 1 >= fmt.len() {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let mut left = false;
+            let mut zero = false;
+            while i < fmt.len() && (fmt[i] == '-' || fmt[i] == '0') {
+                if fmt[i] == '-' {
+                    left = true;
+                } else {
+                    zero = true;
+                }
+                i += 1;
+            }
+            let mut width = 0usize;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                width = width * 10 + fmt[i].to_digit(10).unwrap_or(0) as usize;
+                i += 1;
+            }
+            if i >= fmt.len() {
+                break;
+            }
+            let conv = fmt[i];
+            i += 1;
+            if conv == '%' {
+                out.push('%');
+                continue;
+            }
+            let arg = vals.get(vi).map(|s| s.as_str()).unwrap_or("");
+            vi += 1;
+            let num = parseInt(arg).unwrap_or(0);
+            let text = match conv {
+                's' => String::from(arg),
+                'd' | 'i' => alloc::format!("{}", num),
+                'x' => alloc::format!("{:x}", num),
+                'X' => alloc::format!("{:X}", num),
+                'o' => alloc::format!("{:o}", num),
+                'c' => arg.chars().next().map(String::from).unwrap_or_default(),
+                _ => String::new(),
+            };
+            let padLen = width.saturating_sub(text.chars().count());
+            if left {
+                out.push_str(&text);
+                out.extend(core::iter::repeat(' ').take(padLen));
+            } else {
+                let padChar = if zero && conv != 's' { '0' } else { ' ' };
+                out.extend(core::iter::repeat(padChar).take(padLen));
+                out.push_str(&text);
+            }
+        }
+        if vi >= vals.len() || vi == startVi {
+            break;
+        }
+    }
+    emit(io, &out);
     0
 }
 
