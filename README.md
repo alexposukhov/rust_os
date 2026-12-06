@@ -60,7 +60,7 @@ You should reach the prompt `/ # ` after the boot log.
 
 ## Shell
 
-Builtins: `help echo pwd cd ls cat mkdir rmdir rm touch chmod cp mv head tail wc grep
+Builtins: `help echo pwd cd ls tree cat mkdir rmdir rm touch chmod cp mv head tail wc grep
 sort seq ps spawn kill sleep free uptime uname env export clear gui true false shutdown reboot`
 (`halt` and `poweroff` are aliases of `shutdown`; `shutdown -r` reboots).
 
@@ -74,6 +74,9 @@ Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 / # spawn 3        # background kernel task, see it in `ps`
 / # gui            # desktop; drag windows with the mouse, Esc/Q to leave
 ```
+
+`tree [-d] [-L N] [DIR...]` draws a directory tree (`-d` directories only, `-L N` limits depth)
+and ends with a count of directories and files. Mounted filesystems appear in place.
 
 ## Mounting (`mount`, `umount`)
 

@@ -49,6 +49,7 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
         "rm" => cmdRm(sh, args),
         "touch" => cmdTouch(sh, args),
         "chmod" => cmdChmod(sh, args),
+        "tree" => cmdTree(sh, args, io),
         "mount" => cmdMount(sh, args, io),
         "umount" => cmdUmount(sh, args),
         "cp" => cmdCp(sh, args),
@@ -208,7 +209,7 @@ fn splitLines(data: &[u8]) -> Vec<&[u8]> {
 fn cmdHelp(io: &mut Io) -> i32 {
     emit(
         io,
-        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod mount umount cp mv head tail wc grep\n\
+        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod mount umount tree cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
          \x20         vi (vim) mc (commander) gui true false shutdown (halt, poweroff) reboot\n\
          Scripting: rush/rsh FILE, ./script.rsh (needs +x, .rsh and #!/bin/rsh), source, test/[ ],\n\
@@ -1108,6 +1109,80 @@ fn cmdMount(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
         Err(e) => {
             println!("mount: {}: {}", dir, e);
             1
+        }
+    }
+}
+
+/// `tree [-d] [-L LEVELS] [DIR...]` draws a directory tree with box-style ASCII branches.
+fn cmdTree(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
+    let mut dirsOnly = false;
+    let mut maxDepth = usize::MAX;
+    let mut targets: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" => dirsOnly = true,
+            "-L" => {
+                match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) if n > 0 => maxDepth = n,
+                    _ => {
+                        println!("tree: -L needs a positive number");
+                        return 1;
+                    }
+                }
+                i += 1;
+            }
+            a if a.len() > 1 && a.starts_with('-') => {
+                println!("tree: unknown option '{}' (supported: -d, -L N)", a);
+                return 1;
+            }
+            _ => targets.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    if targets.is_empty() {
+        targets.push(String::from("."));
+    }
+    let f = fs::instance();
+    let (mut dirs, mut files, mut status) = (0usize, 0usize, 0);
+    for t in &targets {
+        match f.resolve(t, sh.cwd) {
+            None => {
+                emit(io, &format!("{} [error opening dir]\n", t));
+                status = 1;
+            }
+            Some(n) => {
+                emit(io, &format!("{}\n", t));
+                if f.isDir(n) {
+                    treeWalk(f, n, "", 1, maxDepth, dirsOnly, io, &mut dirs, &mut files);
+                }
+            }
+        }
+    }
+    let summary = if dirsOnly {
+        format!("\n{} directories\n", dirs)
+    } else {
+        format!("\n{} directories, {} files\n", dirs, files)
+    };
+    emit(io, &summary);
+    status
+}
+
+fn treeWalk(f: &fs::Fs, node: usize, prefix: &str, depth: usize, maxDepth: usize, dirsOnly: bool, io: &mut Io, dirs: &mut usize, files: &mut usize) {
+    // Unreadable directories are shown but not entered (owner r bit, like ls).
+    if depth > maxDepth || f.mode(node) & 0o400 == 0 {
+        return;
+    }
+    let kids: Vec<usize> = f.list(node).into_iter().filter(|&c| !dirsOnly || f.isDir(c)).collect();
+    for (k, &c) in kids.iter().enumerate() {
+        let last = k + 1 == kids.len();
+        emit(io, &format!("{}{}{}\n", prefix, if last { "`-- " } else { "|-- " }, f.name(c)));
+        if f.isDir(c) {
+            *dirs += 1;
+            let next = format!("{}{}", prefix, if last { "    " } else { "|   " });
+            treeWalk(f, c, &next, depth + 1, maxDepth, dirsOnly, io, dirs, files);
+        } else {
+            *files += 1;
         }
     }
 }
