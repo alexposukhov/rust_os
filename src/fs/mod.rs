@@ -81,6 +81,11 @@ pub fn init() {
         let _ = fs.makeDir(dir, 0);
     }
     let _ = fs.writeFile("/etc/hostname", 0, b"rustos\n", false);
+    let osRelease = alloc::format!(
+        "NAME=\"RustOS\"\nID=rustos\nVERSION_ID=\"{v}\"\nVERSION=\"{v}\"\nPRETTY_NAME=\"RustOS {v}\"\n",
+        v = crate::VERSION
+    );
+    let _ = fs.writeFile("/etc/os-release", 0, osRelease.as_bytes(), false);
     let _ = fs.writeFile("/etc/motd", 0, b"Welcome to RustOS. Type 'help' for commands.\n", false);
     let _ = fs.writeFile(
         "/home/readme.txt",

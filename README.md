@@ -27,6 +27,22 @@ rust-objcopy -O elf32-i386 target/x86_64-unknown-none/release/rustos build/kerne
 only accepts 32-bit Multiboot ELF images; the kernel's entry stub is 32-bit
 code that switches to long mode itself.
 
+## Version (`/etc/os-release`)
+
+`build.rs` reads git at build time and the kernel writes `/etc/os-release` at boot
+(`cat /etc/os-release`, also shown by `uname` and the boot banner):
+
+| Git state | VERSION_ID |
+|-----------|------------|
+| HEAD is exactly on the latest tag | `BRANCH_TAG`, e.g. `main_v1.2.0` |
+| commits on top of the latest tag | `BRANCH_TAG_HASH`, e.g. `main_v1.2.0_3fa9c1e` |
+| no tag in the repository | `BRANCH_notag_HASH` |
+| not a git checkout / no `git` | `unknown` |
+
+Characters other than letters, digits, `.` and `-` in branch/tag names become `-`.
+The version is refreshed whenever HEAD, the tags or `build.rs` change. Uncommitted edits do
+not change it.
+
 ## Run
 
 ```

@@ -67,7 +67,7 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
             0
         }
         "uname" => {
-            emit(io, "RustOS rustos 0.1.0 x86_64\n");
+            emit(io, &format!("RustOS rustos {} x86_64\n", crate::VERSION));
             0
         }
         "env" => {

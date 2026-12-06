@@ -38,12 +38,16 @@ mod ui;
 
 use core::panic::PanicInfo;
 
+/// Software version from git (see build.rs): BRANCH_TAG, or BRANCH_TAG_HASH
+/// when there are commits on top of the latest tag.
+pub const VERSION: &str = env!("RUSTOS_VERSION");
+
 /// Entered from boot/mod.rs in 64-bit mode with the Multiboot magic and info pointer.
 #[no_mangle]
 pub extern "C" fn kernelMain(magic: u32, info: usize) -> ! {
     drivers::serial::init();
     drivers::vga::init();
-    println!("RustOS 0.1.0 booting (multiboot magic {:#x})", magic);
+    println!("RustOS {} booting (multiboot magic {:#x})", VERSION, magic);
 
     memory::init(magic, info);
     fs::init();
