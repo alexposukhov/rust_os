@@ -78,6 +78,16 @@ Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 `tree [-d] [-L N] [DIR...]` draws a directory tree (`-d` directories only, `-L N` limits depth)
 and ends with a count of directories and files. Mounted filesystems appear in place.
 
+## GUI file navigator
+
+`gui` opens a **FILES** window on `/`. Click a row to select it; double-click a folder
+(or press Enter / Right) to enter it; the `UP` button, Backspace or Left go to the parent.
+Up/Down/PgUp/PgDn/Home/End move the selection (keyboard goes to the window on top - click it
+first). The status bar shows mode and size of the selection; folders without the owner read
+bit report `PERMISSION DENIED`. Mounted filesystems such as `/proc` can be browsed too.
+The built-in font only has A-Z, 0-9, `- . : / _`, so other characters in names appear blank.
+There is no mouse-wheel/scrollbar yet; use the keys for long lists.
+
 ## Mounting (`mount`, `umount`)
 
 There are no disks yet, so mountable filesystems live in RAM:

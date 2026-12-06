@@ -3,6 +3,7 @@
 //! Enabled on demand with the `gui` shell command (Esc or Q returns to text).
 
 mod font;
+mod navigator;
 
 use crate::drivers::{framebuffer, ps2, vga};
 use crate::{interrupts, process};
@@ -75,6 +76,8 @@ struct Window {
     h: i32,
     title: &'static str,
     lines: &'static [&'static str],
+    /// Some for the file navigator window (its content is drawn by navigator.rs).
+    nav: Option<navigator::Navigator>,
 }
 
 fn drawWindow(c: &mut Canvas, win: &Window, active: bool) {
@@ -83,6 +86,10 @@ fn drawWindow(c: &mut Canvas, win: &Window, active: bool) {
     c.fillRect(win.x, win.y, win.w, TITLE_H, if active { 0x2060C0 } else { 0x607090 });
     c.drawText(win.x + 8, win.y + 7, win.title, 0xFFFFFF, 2);
     c.fillRect(win.x + win.w - 24, win.y + 6, 16, 16, 0xC04040);
+    if let Some(nav) = &win.nav {
+        nav.draw(c, win);
+        return;
+    }
     for (i, line) in win.lines.iter().enumerate() {
         c.drawText(win.x + 12, win.y + TITLE_H + 14 + i as i32 * 24, line, 0x202020, 2);
     }
@@ -131,6 +138,7 @@ pub fn run(requested: Option<(usize, usize)>) {
             h: 150,
             title: "WELCOME",
             lines: &["WELCOME TO RUSTOS", "DRAG ME BY MY TITLE BAR", "ESC OR Q: BACK TO SHELL"],
+            nav: None,
         },
         Window {
             x: 300,
@@ -139,18 +147,37 @@ pub fn run(requested: Option<(usize, usize)>) {
             h: 150,
             title: "SYSTEM",
             lines: &["KERNEL: RUST NO STD", "SCREEN: 32 BIT COLOR", "INPUT: PS2 MOUSE"],
+            nav: None,
+        },
+        // File navigator: opens on "/" and is the active window at start.
+        Window {
+            x: 90,
+            y: 40,
+            w: (width as i32 - 130).clamp(300, 760),
+            h: (height as i32 - TASKBAR_H - 70).clamp(240, 520),
+            title: "FILES",
+            lines: &[],
+            nav: Some(navigator::Navigator::create()),
         },
     ];
     let mut drag: Option<(i32, i32)> = None;
     let mut lastButtons = 0u8;
     let mut lastSeq = u32::MAX;
     let mut lastSecond = u64::MAX;
+    let mut dirty = true;
     loop {
         while let Some(key) = ps2::popKey() {
             if key == 0x1B || key == b'q' || key == b'Q' {
                 framebuffer::shutdown();
                 vga::restoreState(&savedText);
                 return;
+            }
+            // Other keys go to the navigator when it is the top window.
+            if let Some(top) = windows.last_mut() {
+                let h = top.h;
+                if let Some(nav) = top.nav.as_mut() {
+                    dirty |= nav.handleKey(key, h);
+                }
             }
         }
         let (mx, my, buttons, seq) = ps2::mouseSnapshot();
@@ -165,10 +192,20 @@ pub fn run(requested: Option<(usize, usize)>) {
                 };
                 if hit {
                     let w = windows.remove(i);
-                    if my < w.y + TITLE_H {
+                    let inTitle = my < w.y + TITLE_H;
+                    if inTitle {
                         drag = Some((mx - w.x, my - w.y));
                     }
                     windows.push(w); // raise to top
+                    if !inTitle {
+                        if let Some(mut top) = windows.pop() {
+                            if let Some(mut nav) = top.nav.take() {
+                                nav.handleClick(mx, my, &top);
+                                top.nav = Some(nav);
+                            }
+                            windows.push(top);
+                        }
+                    }
                     break;
                 }
             }
@@ -183,7 +220,8 @@ pub fn run(requested: Option<(usize, usize)>) {
             }
         }
         let second = process::uptimeSeconds();
-        if seq != lastSeq || buttons != lastButtons || second != lastSecond {
+        if dirty || seq != lastSeq || buttons != lastButtons || second != lastSecond {
+            dirty = false;
             let mut canvas = Canvas { buf: &mut back, w: width as i32, h: height as i32 };
             drawScene(&mut canvas, &windows, (mx, my));
             framebuffer::blit(&back);

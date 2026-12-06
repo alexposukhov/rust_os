@@ -1,7 +1,7 @@
 //! Tiny 5x7 bitmap font drawn for this project (A-Z, 0-9, '-', '.', ':').
 //! Each glyph is 7 rows; bit 4 of a row is the leftmost pixel.
 
-const GLYPHS: [[u8; 7]; 39] = [
+const GLYPHS: [[u8; 7]; 41] = [
     [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001], // A
     [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110], // B
     [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110], // C
@@ -41,6 +41,8 @@ const GLYPHS: [[u8; 7]; 39] = [
     [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000], // -
     [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100], // .
     [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000], // :
+    [0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000], // /
+    [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111], // _
 ];
 
 /// Returns the glyph for `c` (letters are case-folded); None draws blank.
@@ -52,6 +54,8 @@ pub fn glyph(c: char) -> Option<&'static [u8; 7]> {
         '-' => 36,
         '.' => 37,
         ':' => 38,
+        '/' => 39,
+        '_' => 40,
         _ => return None,
     };
     Some(&GLYPHS[index])
