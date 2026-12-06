@@ -1,0 +1,232 @@
+//! In-memory filesystem (ramfs): an arena of nodes addressed by index.
+//! Design decision: indices instead of pointers keep it safe Rust and make
+//! deletion trivial (slots are recycled). Node 0 is always the root.
+
+use crate::sync::Global;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+struct Node {
+    name: String,
+    parent: usize,
+    isDir: bool,
+    children: Vec<usize>,
+    data: Vec<u8>,
+    alive: bool,
+}
+
+pub struct Fs {
+    nodes: Vec<Node>,
+}
+
+static FS: Global<Fs> = Global::new(Fs { nodes: Vec::new() });
+
+pub fn instance() -> &'static mut Fs {
+    FS.get()
+}
+
+pub fn init() {
+    let fs = instance();
+    fs.nodes.push(Node {
+        name: String::new(),
+        parent: 0,
+        isDir: true,
+        children: Vec::new(),
+        data: Vec::new(),
+        alive: true,
+    });
+    for dir in ["/bin", "/etc", "/tmp", "/home"] {
+        let _ = fs.makeDir(dir, 0);
+    }
+    let _ = fs.writeFile("/etc/hostname", 0, b"rustos\n", false);
+    let _ = fs.writeFile("/etc/motd", 0, b"Welcome to RustOS. Type 'help' for commands.\n", false);
+    let _ = fs.writeFile(
+        "/home/readme.txt",
+        0,
+        b"This is an in-memory filesystem.\nTry: echo hi > /tmp/a; cat /tmp/a | grep h\n",
+        false,
+    );
+}
+
+impl Fs {
+    pub fn resolve(&self, path: &str, cwd: usize) -> Option<usize> {
+        let mut cur = if path.starts_with('/') { 0 } else { cwd };
+        for comp in path.split('/') {
+            match comp {
+                "" | "." => {}
+                ".." => cur = self.nodes[cur].parent,
+                name => {
+                    if !self.nodes[cur].isDir {
+                        return None;
+                    }
+                    cur = *self.nodes[cur].children.iter().find(|&&c| self.nodes[c].name == name)?;
+                }
+            }
+        }
+        Some(cur)
+    }
+
+    pub fn alive(&self, i: usize) -> bool {
+        i < self.nodes.len() && self.nodes[i].alive
+    }
+
+    pub fn isDir(&self, i: usize) -> bool {
+        self.nodes[i].isDir
+    }
+
+    pub fn name(&self, i: usize) -> &str {
+        &self.nodes[i].name
+    }
+
+    pub fn size(&self, i: usize) -> usize {
+        self.nodes[i].data.len()
+    }
+
+    pub fn list(&self, i: usize) -> Vec<usize> {
+        let mut v = self.nodes[i].children.clone();
+        v.sort_by(|a, b| self.nodes[*a].name.cmp(&self.nodes[*b].name));
+        v
+    }
+
+    pub fn pathOf(&self, i: usize) -> String {
+        if i == 0 {
+            return String::from("/");
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        let mut cur = i;
+        while cur != 0 {
+            parts.push(&self.nodes[cur].name);
+            cur = self.nodes[cur].parent;
+        }
+        let mut out = String::new();
+        for p in parts.iter().rev() {
+            out.push('/');
+            out.push_str(p);
+        }
+        out
+    }
+
+    /// Splits a path into (existing parent directory index, final name).
+    pub fn splitParent(&self, path: &str, cwd: usize) -> Result<(usize, String), &'static str> {
+        let trimmed = path.trim_end_matches('/');
+        let (parentPath, name) = match trimmed.rfind('/') {
+            Some(0) => ("/", &trimmed[1..]),
+            Some(p) => (&trimmed[..p], &trimmed[p + 1..]),
+            None => (".", trimmed),
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            return Err("Invalid argument");
+        }
+        let parent = self.resolve(parentPath, cwd).ok_or("No such file or directory")?;
+        if !self.nodes[parent].isDir {
+            return Err("Not a directory");
+        }
+        Ok((parent, String::from(name)))
+    }
+
+    fn addNode(&mut self, parent: usize, name: String, isDir: bool) -> usize {
+        let node = Node { name, parent, isDir, children: Vec::new(), data: Vec::new(), alive: true };
+        let idx = match self.nodes.iter().position(|n| !n.alive) {
+            Some(slot) => {
+                self.nodes[slot] = node;
+                slot
+            }
+            None => {
+                self.nodes.push(node);
+                self.nodes.len() - 1
+            }
+        };
+        self.nodes[parent].children.push(idx);
+        idx
+    }
+
+    fn findChild(&self, parent: usize, name: &str) -> Option<usize> {
+        self.nodes[parent].children.iter().copied().find(|&c| self.nodes[c].name == name)
+    }
+
+    pub fn makeDir(&mut self, path: &str, cwd: usize) -> Result<usize, &'static str> {
+        let (parent, name) = self.splitParent(path, cwd)?;
+        if self.findChild(parent, &name).is_some() {
+            return Err("File exists");
+        }
+        Ok(self.addNode(parent, name, true))
+    }
+
+    /// Creates an empty file, or returns the existing file's index.
+    pub fn makeFile(&mut self, path: &str, cwd: usize) -> Result<usize, &'static str> {
+        let (parent, name) = self.splitParent(path, cwd)?;
+        match self.findChild(parent, &name) {
+            Some(i) if self.nodes[i].isDir => Err("Is a directory"),
+            Some(i) => Ok(i),
+            None => Ok(self.addNode(parent, name, false)),
+        }
+    }
+
+    pub fn writeFile(&mut self, path: &str, cwd: usize, data: &[u8], append: bool) -> Result<(), &'static str> {
+        let i = self.makeFile(path, cwd)?;
+        if !append {
+            self.nodes[i].data.clear();
+        }
+        self.nodes[i].data.extend_from_slice(data);
+        Ok(())
+    }
+
+    pub fn readFile(&self, path: &str, cwd: usize) -> Result<Vec<u8>, &'static str> {
+        let i = self.resolve(path, cwd).ok_or("No such file or directory")?;
+        if self.nodes[i].isDir {
+            return Err("Is a directory");
+        }
+        Ok(self.nodes[i].data.clone())
+    }
+
+    fn killRecursive(&mut self, i: usize) {
+        let kids = core::mem::take(&mut self.nodes[i].children);
+        for c in kids {
+            self.killRecursive(c);
+        }
+        let n = &mut self.nodes[i];
+        n.alive = false;
+        n.name = String::new();
+        n.data = Vec::new();
+    }
+
+    /// Removes a file or a whole subtree. The root cannot be removed.
+    pub fn removeNode(&mut self, i: usize) -> Result<(), &'static str> {
+        if i == 0 {
+            return Err("Permission denied");
+        }
+        let parent = self.nodes[i].parent;
+        self.nodes[parent].children.retain(|&c| c != i);
+        self.killRecursive(i);
+        Ok(())
+    }
+
+    pub fn moveNode(&mut self, i: usize, newParent: usize, newName: String) -> Result<(), &'static str> {
+        if i == 0 {
+            return Err("Permission denied");
+        }
+        // Refuse to move a directory into itself or its own descendants.
+        let mut cur = newParent;
+        loop {
+            if cur == i {
+                return Err("Invalid argument");
+            }
+            if cur == 0 {
+                break;
+            }
+            cur = self.nodes[cur].parent;
+        }
+        if let Some(existing) = self.findChild(newParent, &newName) {
+            if existing == i {
+                return Ok(());
+            }
+            return Err("File exists");
+        }
+        let oldParent = self.nodes[i].parent;
+        self.nodes[oldParent].children.retain(|&c| c != i);
+        self.nodes[i].parent = newParent;
+        self.nodes[i].name = newName;
+        self.nodes[newParent].children.push(i);
+        Ok(())
+    }
+}

@@ -1,0 +1,94 @@
+# RustOS - minimal x86_64 kernel for QEMU
+
+A freestanding kernel written from scratch in Rust. **No external crates**:
+only `core` and `alloc` from the Rust sysroot.
+
+## Requirements
+
+* Rust toolchain (stable) with the bare-metal target and LLVM tools:
+  ```
+  rustup target add x86_64-unknown-none
+  rustup component add llvm-tools
+  ```
+* `qemu-system-x86_64` to run it (not a build dependency).
+
+## Build
+
+```
+./build.sh
+```
+Which is equivalent to:
+```
+cargo build --release
+rust-objcopy -O elf32-i386 target/x86_64-unknown-none/release/rustos build/kernel32.elf
+```
+(`rust-objcopy` lives in `$(rustc --print sysroot)/lib/rustlib/<host>/bin/`; GNU
+`objcopy` works too.) The conversion is needed because QEMU's `-kernel` loader
+only accepts 32-bit Multiboot ELF images; the kernel's entry stub is 32-bit
+code that switches to long mode itself.
+
+## Run
+
+```
+./run.sh
+```
+Which is equivalent to:
+```
+qemu-system-x86_64 -kernel build/kernel32.elf -m 128M -vga std -serial stdio -no-reboot
+```
+You can type in the QEMU window (PS/2 keyboard) or in the launching terminal
+(serial). Headless: add `-display none` (the `gui` command then reports no framebuffer
+only if `-vga std` is missing).
+
+You should reach the prompt `/ # ` after the boot log.
+
+## Shell
+
+Builtins: `help echo pwd cd ls cat mkdir rmdir rm touch cp mv head tail wc grep
+sort seq ps spawn kill sleep free uptime uname env export clear gui true false halt reboot`.
+
+Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
+`X=1`, `$X`, `${X}`, `$?`, quotes `'...'` and `"..."`.
+
+```
+/ # echo hello > /tmp/a
+/ # seq 5 | sort -r | head -n 2
+/ # cat /tmp/a | grep -i HEL
+/ # spawn 3        # background kernel task, see it in `ps`
+/ # gui            # desktop; drag windows with the mouse, Esc/Q to leave
+```
+
+## Layout
+
+```
+linker.ld                 kernel at 1 MiB
+src/boot/                 Multiboot v1+v2 headers, 32->64-bit switch, identity paging
+src/memory/               pmm (bitmap), vmm (page tables), heap (free list), memory map
+src/interrupts/           IDT + asm stubs, 8259 PIC, PIT timer
+src/drivers/              serial, vga text, ps2 keyboard+mouse, pci, bga framebuffer, console
+src/process/              tasks + cooperative context switch
+src/fs/                   in-memory filesystem
+src/shell/                parser + builtin utilities
+src/ui/                   desktop skeleton (windows, taskbar, cursor)
+```
+
+## Design notes
+
+* **Boot**: both Multiboot headers share one 32-bit entry; QEMU uses v1, GRUB2 v2.
+  First 4 GiB identity-mapped with 2 MiB pages (covers RAM and the PCI framebuffer).
+* **Memory**: bitmap frame allocator over the first 1 GiB, 4-level page-table
+  walker that splits 2 MiB pages on demand, 8 MiB heap taken from contiguous frames.
+* **Interrupts**: PIC remapped to vectors 32-47; hand-written asm stubs build a
+  `TrapFrame`. Exceptions print state and halt. APIC is not implemented.
+* **Tasks**: ring-0 threads, cooperative round-robin (`yieldNow`). Waiting for
+  input or sleeping yields automatically. No preemption yet.
+* **Graphics**: Bochs VGA (`-vga std`) via port 0x1CE/0x1CF; framebuffer address
+  from PCI BAR0. The `gui` command is the "switch on" point.
+* **unsafe**: every `unsafe` block carries a `SAFETY` comment.
+
+## Known limitations
+
+* Pipelines buffer each stage's output (no streaming); `cat` with no input does not read the console.
+* Ramfs only: nothing persists across reboot.
+* If linking complains about duplicate `memcpy`/`memset`, delete `src/runtime.rs`
+  and its `mod runtime;` line (the sysroot's compiler-builtins then provides them).

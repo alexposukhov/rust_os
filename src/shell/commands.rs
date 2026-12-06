@@ -1,0 +1,622 @@
+//! BusyBox-style builtin utilities, all implemented from scratch.
+//! Signature: they read `io.input` when piped, append to `io.out`, and
+//! report errors directly on the console (like stderr).
+
+use super::{parseNumber, Io, Shell};
+use crate::drivers::{console, port};
+use crate::fs;
+use crate::{interrupts, memory, process, ui};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Dispatches one command. `args` is never empty (the parser guarantees it).
+pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
+    match args[0].as_str() {
+        "help" => cmdHelp(io),
+        "echo" => cmdEcho(args, io),
+        "pwd" => {
+            emit(io, &format!("{}\n", fs::instance().pathOf(sh.cwd)));
+            0
+        }
+        "cd" => cmdCd(sh, args),
+        "ls" => cmdLs(sh, args, io),
+        "cat" => cmdCat(sh, args, io),
+        "mkdir" => cmdMkdir(sh, args),
+        "rmdir" => cmdRmdir(sh, args),
+        "rm" => cmdRm(sh, args),
+        "touch" => cmdTouch(sh, args),
+        "cp" => cmdCp(sh, args),
+        "mv" => cmdMv(sh, args),
+        "head" => cmdHeadTail(sh, args, io, true),
+        "tail" => cmdHeadTail(sh, args, io, false),
+        "wc" => cmdWc(sh, args, io),
+        "grep" => cmdGrep(sh, args, io),
+        "sort" => cmdSort(sh, args, io),
+        "seq" => cmdSeq(args, io),
+        "ps" => cmdPs(io),
+        "spawn" => cmdSpawn(args, io),
+        "kill" => cmdKill(args),
+        "sleep" => cmdSleep(args),
+        "free" => cmdFree(io),
+        "uptime" => {
+            emit(io, &format!("up {} seconds\n", process::uptimeSeconds()));
+            0
+        }
+        "uname" => {
+            emit(io, "RustOS rustos 0.1.0 x86_64\n");
+            0
+        }
+        "env" => {
+            for (k, v) in &sh.env {
+                emit(io, &format!("{}={}\n", k, v));
+            }
+            0
+        }
+        "export" => {
+            for a in &args[1..] {
+                if let Some(p) = a.find('=') {
+                    sh.setVar(&a[..p], &a[p + 1..]);
+                }
+            }
+            0
+        }
+        "clear" => {
+            console::clear();
+            0
+        }
+        "gui" => {
+            ui::run();
+            0
+        }
+        "true" => 0,
+        "false" => 1,
+        "exit" => {
+            println!("exit: this is the only shell; use 'halt' to power off");
+            1
+        }
+        "halt" | "poweroff" => {
+            println!("System halted.");
+            port::outw(0x604, 0x2000); // QEMU ACPI power-off
+            interrupts::halt()
+        }
+        "reboot" => {
+            println!("Rebooting...");
+            port::outb(0x64, 0xFE); // pulse CPU reset line via the keyboard controller
+            interrupts::halt()
+        }
+        other => {
+            println!("sh: {}: not found", other);
+            127
+        }
+    }
+}
+
+fn emit(io: &mut Io, s: &str) {
+    io.out.extend_from_slice(s.as_bytes());
+}
+
+/// Separates `-abc` style flags from operands (`--` ends flag parsing).
+fn splitFlags(args: &[String]) -> (Vec<char>, Vec<String>) {
+    let mut flags = Vec::new();
+    let mut rest = Vec::new();
+    let mut done = false;
+    for a in &args[1..] {
+        if !done && a.as_str() == "--" {
+            done = true;
+        } else if !done && a.len() > 1 && a.starts_with('-') {
+            flags.extend(a[1..].chars());
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    (flags, rest)
+}
+
+/// Collects (name, bytes) for each file operand, or stdin when none given.
+fn gather(sh: &Shell, files: &[String], io: &Io, cmd: &str) -> (Vec<(String, Vec<u8>)>, i32) {
+    let mut v = Vec::new();
+    let mut status = 0;
+    if files.is_empty() {
+        if io.hasInput {
+            v.push((String::from("-"), io.input.clone()));
+        }
+    } else {
+        for f in files {
+            match fs::instance().readFile(f, sh.cwd) {
+                Ok(d) => v.push((f.clone(), d)),
+                Err(e) => {
+                    println!("{}: {}: {}", cmd, f, e);
+                    status = 1;
+                }
+            }
+        }
+    }
+    (v, status)
+}
+
+fn splitLines(data: &[u8]) -> Vec<&[u8]> {
+    let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
+    if let Some(last) = lines.last() {
+        if last.is_empty() {
+            lines.pop();
+        }
+    }
+    lines
+}
+
+fn cmdHelp(io: &mut Io) -> i32 {
+    emit(
+        io,
+        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch cp mv head tail wc grep\n\
+         \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
+         \x20         gui true false halt reboot\n\
+         Syntax:   cmd1 | cmd2   cmd > file   cmd >> file   cmd < file   a; b   VAR=x   $VAR   $?\n\
+         Quoting:  'literal'  \"with $VAR\"   Line editing: Backspace, Ctrl-C, Ctrl-L\n",
+    );
+    0
+}
+
+fn cmdEcho(args: &[String], io: &mut Io) -> i32 {
+    let mut start = 1;
+    let mut newline = true;
+    if args.len() > 1 && args[1].as_str() == "-n" {
+        newline = false;
+        start = 2;
+    }
+    emit(io, &args[start..].join(" "));
+    if newline {
+        emit(io, "\n");
+    }
+    0
+}
+
+fn cmdCd(sh: &mut Shell, args: &[String]) -> i32 {
+    let target = args.get(1).map(|s| s.as_str()).unwrap_or("/");
+    let f = fs::instance();
+    match f.resolve(target, sh.cwd) {
+        None => {
+            println!("cd: {}: No such file or directory", target);
+            1
+        }
+        Some(i) if !f.isDir(i) => {
+            println!("cd: {}: Not a directory", target);
+            1
+        }
+        Some(i) => {
+            sh.cwd = i;
+            0
+        }
+    }
+}
+
+fn lsLine(io: &mut Io, i: usize, long: bool) {
+    let f = fs::instance();
+    if long {
+        let mode = if f.isDir(i) { "drwxr-xr-x" } else { "-rw-r--r--" };
+        emit(io, &format!("{} {:>8} {}\n", mode, f.size(i), f.name(i)));
+    } else {
+        emit(io, &format!("{}\n", f.name(i)));
+    }
+}
+
+fn cmdLs(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
+    let (flags, mut paths) = splitFlags(args);
+    let long = flags.contains(&'l');
+    if paths.is_empty() {
+        paths.push(String::from("."));
+    }
+    let f = fs::instance();
+    let mut status = 0;
+    for p in &paths {
+        match f.resolve(p, sh.cwd) {
+            None => {
+                println!("ls: {}: No such file or directory", p);
+                status = 1;
+            }
+            Some(i) if f.isDir(i) => {
+                for c in f.list(i) {
+                    lsLine(io, c, long);
+                }
+            }
+            Some(i) => lsLine(io, i, long),
+        }
+    }
+    status
+}
+
+fn cmdCat(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
+    let (_, files) = splitFlags(args);
+    let (inputs, status) = gather(sh, &files, io, "cat");
+    for (_, data) in inputs {
+        io.out.extend_from_slice(&data);
+    }
+    status
+}
+
+fn cmdMkdir(sh: &Shell, args: &[String]) -> i32 {
+    let (flags, paths) = splitFlags(args);
+    if paths.is_empty() {
+        println!("mkdir: missing operand");
+        return 1;
+    }
+    let parents = flags.contains(&'p');
+    let f = fs::instance();
+    let mut status = 0;
+    for p in &paths {
+        if !parents {
+            if let Err(e) = f.makeDir(p, sh.cwd) {
+                println!("mkdir: {}: {}", p, e);
+                status = 1;
+            }
+            continue;
+        }
+        let mut acc = String::new();
+        if p.starts_with('/') {
+            acc.push('/');
+        }
+        for comp in p.split('/').filter(|c| !c.is_empty()) {
+            if !acc.is_empty() && !acc.ends_with('/') {
+                acc.push('/');
+            }
+            acc.push_str(comp);
+            if f.resolve(&acc, sh.cwd).is_none() {
+                if let Err(e) = f.makeDir(&acc, sh.cwd) {
+                    println!("mkdir: {}: {}", acc, e);
+                    status = 1;
+                    break;
+                }
+            }
+        }
+    }
+    status
+}
+
+fn cmdRmdir(sh: &Shell, args: &[String]) -> i32 {
+    let (_, paths) = splitFlags(args);
+    let f = fs::instance();
+    let mut status = 0;
+    for p in &paths {
+        match f.resolve(p, sh.cwd) {
+            None => {
+                println!("rmdir: {}: No such file or directory", p);
+                status = 1;
+            }
+            Some(i) if !f.isDir(i) => {
+                println!("rmdir: {}: Not a directory", p);
+                status = 1;
+            }
+            Some(i) if !f.list(i).is_empty() => {
+                println!("rmdir: {}: Directory not empty", p);
+                status = 1;
+            }
+            Some(i) => {
+                if let Err(e) = f.removeNode(i) {
+                    println!("rmdir: {}: {}", p, e);
+                    status = 1;
+                }
+            }
+        }
+    }
+    status
+}
+
+fn cmdRm(sh: &mut Shell, args: &[String]) -> i32 {
+    let (flags, paths) = splitFlags(args);
+    let recursive = flags.contains(&'r') || flags.contains(&'R');
+    let force = flags.contains(&'f');
+    if paths.is_empty() && !force {
+        println!("rm: missing operand");
+        return 1;
+    }
+    let f = fs::instance();
+    let mut status = 0;
+    for p in &paths {
+        match f.resolve(p, sh.cwd) {
+            None => {
+                if !force {
+                    println!("rm: {}: No such file or directory", p);
+                    status = 1;
+                }
+            }
+            Some(i) if f.isDir(i) && !recursive => {
+                println!("rm: {}: Is a directory (use -r)", p);
+                status = 1;
+            }
+            Some(i) => {
+                if let Err(e) = f.removeNode(i) {
+                    println!("rm: {}: {}", p, e);
+                    status = 1;
+                }
+            }
+        }
+    }
+    if !f.alive(sh.cwd) {
+        sh.cwd = 0;
+    }
+    status
+}
+
+fn cmdTouch(sh: &Shell, args: &[String]) -> i32 {
+    let (_, paths) = splitFlags(args);
+    let mut status = 0;
+    for p in &paths {
+        if let Err(e) = fs::instance().makeFile(p, sh.cwd) {
+            println!("touch: {}: {}", p, e);
+            status = 1;
+        }
+    }
+    status
+}
+
+fn baseName(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+fn cmdCp(sh: &Shell, args: &[String]) -> i32 {
+    let (_, ops) = splitFlags(args);
+    if ops.len() != 2 {
+        println!("cp: usage: cp SRC DST");
+        return 1;
+    }
+    let f = fs::instance();
+    let data = match f.readFile(&ops[0], sh.cwd) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("cp: {}: {}", ops[0], e);
+            return 1;
+        }
+    };
+    let dst = match f.resolve(&ops[1], sh.cwd) {
+        Some(i) if f.isDir(i) => format!("{}/{}", f.pathOf(i).trim_end_matches('/'), baseName(&ops[0])),
+        _ => ops[1].clone(),
+    };
+    match f.writeFile(&dst, sh.cwd, &data, false) {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("cp: {}: {}", dst, e);
+            1
+        }
+    }
+}
+
+fn cmdMv(sh: &Shell, args: &[String]) -> i32 {
+    let (_, ops) = splitFlags(args);
+    if ops.len() != 2 {
+        println!("mv: usage: mv SRC DST");
+        return 1;
+    }
+    let f = fs::instance();
+    let src = match f.resolve(&ops[0], sh.cwd) {
+        Some(i) => i,
+        None => {
+            println!("mv: {}: No such file or directory", ops[0]);
+            return 1;
+        }
+    };
+    let target = match f.resolve(&ops[1], sh.cwd) {
+        Some(d) if f.isDir(d) => Ok((d, String::from(f.name(src)))),
+        _ => f.splitParent(&ops[1], sh.cwd),
+    };
+    let result = match target {
+        Ok((parent, name)) => f.moveNode(src, parent, name),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("mv: {}", e);
+            1
+        }
+    }
+}
+
+fn cmdHeadTail(sh: &Shell, args: &[String], io: &mut Io, head: bool) -> i32 {
+    let mut count = 10;
+    let mut files = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-n" && i + 1 < args.len() {
+            count = parseNumber(&args[i + 1]).unwrap_or(10);
+            i += 2;
+            continue;
+        }
+        match a.strip_prefix('-').and_then(parseNumber) {
+            Some(n) => count = n,
+            None => files.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    let (inputs, status) = gather(sh, &files, io, if head { "head" } else { "tail" });
+    for (_, data) in &inputs {
+        let lines = splitLines(data);
+        let slice = if head {
+            &lines[..count.min(lines.len())]
+        } else {
+            &lines[lines.len().saturating_sub(count)..]
+        };
+        for l in slice {
+            io.out.extend_from_slice(l);
+            io.out.push(b'\n');
+        }
+    }
+    status
+}
+
+fn cmdWc(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
+    let (flags, files) = splitFlags(args);
+    let all = !flags.contains(&'l') && !flags.contains(&'w') && !flags.contains(&'c');
+    let (inputs, status) = gather(sh, &files, io, "wc");
+    for (name, data) in &inputs {
+        let lines = data.iter().filter(|&&b| b == b'\n').count();
+        let words = data.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()).count();
+        let mut line = String::new();
+        if all || flags.contains(&'l') {
+            line.push_str(&format!("{:>7} ", lines));
+        }
+        if all || flags.contains(&'w') {
+            line.push_str(&format!("{:>7} ", words));
+        }
+        if all || flags.contains(&'c') {
+            line.push_str(&format!("{:>7} ", data.len()));
+        }
+        if name.as_str() != "-" {
+            line.push_str(name);
+        }
+        emit(io, line.trim_end());
+        emit(io, "\n");
+    }
+    status
+}
+
+fn lowerBytes(s: &[u8]) -> Vec<u8> {
+    s.iter().map(|b| b.to_ascii_lowercase()).collect()
+}
+
+fn containsBytes(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn cmdGrep(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
+    let (flags, ops) = splitFlags(args);
+    if ops.is_empty() {
+        println!("grep: usage: grep [-ivc] PATTERN [FILE...]");
+        return 2;
+    }
+    let ignoreCase = flags.contains(&'i');
+    let invert = flags.contains(&'v');
+    let countOnly = flags.contains(&'c');
+    let pattern = if ignoreCase { lowerBytes(ops[0].as_bytes()) } else { ops[0].as_bytes().to_vec() };
+    let files: Vec<String> = ops[1..].to_vec();
+    let (inputs, mut status) = gather(sh, &files, io, "grep");
+    let prefix = files.len() > 1;
+    let mut matched = 0usize;
+    for (name, data) in &inputs {
+        let mut count = 0usize;
+        for line in splitLines(data) {
+            let hay = if ignoreCase { lowerBytes(line) } else { line.to_vec() };
+            if containsBytes(&hay, &pattern) != invert {
+                count += 1;
+                if !countOnly {
+                    if prefix {
+                        emit(io, &format!("{}:", name));
+                    }
+                    io.out.extend_from_slice(line);
+                    io.out.push(b'\n');
+                }
+            }
+        }
+        if countOnly {
+            emit(io, &format!("{}\n", count));
+        }
+        matched += count;
+    }
+    if status == 0 && matched == 0 {
+        status = 1;
+    }
+    status
+}
+
+fn cmdSort(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
+    let (flags, files) = splitFlags(args);
+    let (inputs, status) = gather(sh, &files, io, "sort");
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for (_, data) in &inputs {
+        for l in splitLines(data) {
+            all.push(l.to_vec());
+        }
+    }
+    all.sort();
+    if flags.contains(&'r') {
+        all.reverse();
+    }
+    for l in all {
+        io.out.extend_from_slice(&l);
+        io.out.push(b'\n');
+    }
+    status
+}
+
+fn cmdSeq(args: &[String], io: &mut Io) -> i32 {
+    let nums: Vec<usize> = args[1..].iter().filter_map(|a| parseNumber(a)).collect();
+    let (from, to) = match nums.as_slice() {
+        [n] => (1, *n),
+        [a, b] => (*a, *b),
+        _ => {
+            println!("seq: usage: seq LAST | seq FIRST LAST");
+            return 1;
+        }
+    };
+    for i in from..=to {
+        emit(io, &format!("{}\n", i));
+    }
+    0
+}
+
+fn cmdPs(io: &mut Io) -> i32 {
+    emit(io, "  PID STATE    NAME\n");
+    for (id, name, state) in process::list() {
+        emit(io, &format!("{:>5} {:<8} {}\n", id, state, name));
+    }
+    0
+}
+
+fn workerTask(count: usize) {
+    for i in 0..count {
+        process::sleepTicks(interrupts::TICK_HZ);
+        println!("[worker] tick {}/{}", i + 1, count);
+    }
+}
+
+fn cmdSpawn(args: &[String], io: &mut Io) -> i32 {
+    let count = args.get(1).and_then(|a| parseNumber(a)).unwrap_or(5);
+    let id = process::spawn("worker", workerTask, count);
+    emit(io, &format!("spawned worker pid {} ({} ticks)\n", id, count));
+    0
+}
+
+fn cmdKill(args: &[String]) -> i32 {
+    match args.get(1).and_then(|a| parseNumber(a)) {
+        Some(id) if process::kill(id) => 0,
+        Some(id) => {
+            println!("kill: ({}) - cannot kill (no such task, shell, or self)", id);
+            1
+        }
+        None => {
+            println!("kill: usage: kill PID");
+            1
+        }
+    }
+}
+
+fn cmdSleep(args: &[String]) -> i32 {
+    match args.get(1).and_then(|a| parseNumber(a)) {
+        Some(s) => {
+            process::sleepTicks(s as u64 * interrupts::TICK_HZ);
+            0
+        }
+        None => {
+            println!("sleep: usage: sleep SECONDS");
+            1
+        }
+    }
+}
+
+fn cmdFree(io: &mut Io) -> i32 {
+    let frame = memory::pmm::FRAME_SIZE;
+    let total = memory::pmm::totalFrames() * frame / 1024;
+    let free = memory::pmm::freeFrames() * frame / 1024;
+    emit(
+        io,
+        &format!(
+            "Physical KiB: total {} used {} free {}\nHeap     KiB: total {} used {}\n",
+            total,
+            total - free,
+            free,
+            memory::heap::totalBytes() / 1024,
+            memory::heap::usedBytes() / 1024
+        ),
+    );
+    0
+}
