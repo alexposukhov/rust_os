@@ -27,19 +27,17 @@ fn bgaRead(index: u16) -> u16 {
     port::inw(DATA_PORT)
 }
 
-/// Switches to `width`x`height` 32-bpp graphics. Returns false if unavailable.
-pub fn init(width: usize, height: usize) -> bool {
+/// Switches to `width`x`height` 32-bpp graphics. Returns the mode the card
+/// actually accepted (read back from its registers), or None if unavailable.
+pub fn init(width: usize, height: usize) -> Option<(usize, usize)> {
     let id = bgaRead(0);
     if !(0xB0C0..=0xB0CF).contains(&id) {
-        return false;
+        return None;
     }
-    let (bus, dev, func) = match pci::findDevice(0x1234, 0x1111) {
-        Some(loc) => loc,
-        None => return false,
-    };
+    let (bus, dev, func) = pci::findDevice(0x1234, 0x1111)?;
     let bar = pci::readConfig(bus, dev, func, 0x10) & !0xF;
     if bar == 0 {
-        return false;
+        return None;
     }
     let command = pci::readConfig(bus, dev, func, 0x04);
     pci::writeConfig(bus, dev, func, 0x04, command | 0x02); // memory space enable
@@ -49,8 +47,10 @@ pub fn init(width: usize, height: usize) -> bool {
     bgaWrite(2, height as u16);
     bgaWrite(3, 32);
     bgaWrite(4, 0x41); // enabled + linear framebuffer
-    *FB.get() = Some(Info { base: bar as usize, width, height });
-    true
+    // Trust the card, not the request: it may clamp or reject a mode.
+    let (actualW, actualH) = (bgaRead(1) as usize, bgaRead(2) as usize);
+    *FB.get() = Some(Info { base: bar as usize, width: actualW, height: actualH });
+    Some((actualW, actualH))
 }
 
 /// Copies a full `width*height` XRGB image to the screen.

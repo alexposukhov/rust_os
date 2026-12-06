@@ -13,7 +13,7 @@ pub struct Region {
 }
 
 const MAX_REGIONS: usize = 32;
-const HEAP_BYTES: usize = 8 * 1024 * 1024;
+const HEAP_BYTES: usize = 32 * 1024 * 1024;
 
 extern "C" {
     /// Provided by linker.ld: first byte after the kernel image.

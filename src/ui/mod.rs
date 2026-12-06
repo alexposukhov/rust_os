@@ -4,14 +4,18 @@
 
 mod font;
 
-use crate::drivers::{framebuffer, ps2};
+use crate::drivers::{framebuffer, ps2, vga};
 use crate::{interrupts, process};
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-const WIDTH: usize = 800;
-const HEIGHT: usize = 600;
+// Default mode; override with `gui WIDTH HEIGHT`. QEMU's std VGA has 16 MiB
+// of video memory, so W*H*4 must stay under that (1920x1080 = 8.3 MB). The
+// back buffer is the same size and comes from the kernel heap.
+const DEFAULT_WIDTH: usize = 1920;
+const DEFAULT_HEIGHT: usize = 1080;
+const MAX_PIXELS: usize = 16 * 1024 * 1024 / 4;
 const TITLE_H: i32 = 28;
 const TASKBAR_H: i32 = 28;
 
@@ -101,13 +105,24 @@ fn drawScene(c: &mut Canvas, windows: &[Window], mouse: (i32, i32)) {
 }
 
 /// Runs the desktop until Esc/Q. Returns to the text console afterwards.
-pub fn run() {
-    if !framebuffer::init(WIDTH, HEIGHT) {
-        println!("gui: no Bochs VGA framebuffer found (start QEMU with -vga std)");
+pub fn run(requested: Option<(usize, usize)>) {
+    let (reqW, reqH) = requested.unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
+    if reqW < 640 || reqH < 480 || reqW > 2560 || reqH > 1600 || reqW * reqH > MAX_PIXELS {
+        println!("gui: unsupported size {}x{} (min 640x480, max 16 MiB of pixels)", reqW, reqH);
         return;
     }
-    ps2::setMouseBounds(WIDTH as i32, HEIGHT as i32);
-    let mut back = vec![0u32; WIDTH * HEIGHT];
+    // Graphics mode clobbers the text font/screen/registers; keep a copy.
+    let savedText = vga::saveState();
+    let (width, height) = match framebuffer::init(reqW, reqH) {
+        Some(mode) => mode,
+        None => {
+            println!("gui: no Bochs VGA framebuffer found (start QEMU with -vga std)");
+            return;
+        }
+    };
+    println!("gui: requested {}x{}, card reports {}x{}", reqW, reqH, width, height);
+    ps2::setMouseBounds(width as i32, height as i32);
+    let mut back = vec![0u32; width * height];
     let mut windows: Vec<Window> = vec![
         Window {
             x: 60,
@@ -123,7 +138,7 @@ pub fn run() {
             w: 380,
             h: 150,
             title: "SYSTEM",
-            lines: &["KERNEL: RUST NO STD", "SCREEN: 800X600 32 BIT", "INPUT: PS2 MOUSE"],
+            lines: &["KERNEL: RUST NO STD", "SCREEN: 32 BIT COLOR", "INPUT: PS2 MOUSE"],
         },
     ];
     let mut drag: Option<(i32, i32)> = None;
@@ -134,6 +149,7 @@ pub fn run() {
         while let Some(key) = ps2::popKey() {
             if key == 0x1B || key == b'q' || key == b'Q' {
                 framebuffer::shutdown();
+                vga::restoreState(&savedText);
                 return;
             }
         }
@@ -168,7 +184,7 @@ pub fn run() {
         }
         let second = process::uptimeSeconds();
         if seq != lastSeq || buttons != lastButtons || second != lastSecond {
-            let mut canvas = Canvas { buf: &mut back, w: WIDTH as i32, h: HEIGHT as i32 };
+            let mut canvas = Canvas { buf: &mut back, w: width as i32, h: height as i32 };
             drawScene(&mut canvas, &windows, (mx, my));
             framebuffer::blit(&back);
             lastSeq = seq;

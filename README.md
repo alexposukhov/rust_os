@@ -45,7 +45,8 @@ You should reach the prompt `/ # ` after the boot log.
 ## Shell
 
 Builtins: `help echo pwd cd ls cat mkdir rmdir rm touch cp mv head tail wc grep
-sort seq ps spawn kill sleep free uptime uname env export clear gui true false halt reboot`.
+sort seq ps spawn kill sleep free uptime uname env export clear gui true false shutdown reboot`
+(`halt` and `poweroff` are aliases of `shutdown`; `shutdown -r` reboots).
 
 Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 `X=1`, `$X`, `${X}`, `$?`, quotes `'...'` and `"..."`.

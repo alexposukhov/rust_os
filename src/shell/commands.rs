@@ -66,30 +66,58 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
             0
         }
         "gui" => {
-            ui::run();
+            let size = match (args.get(1), args.get(2)) {
+                (Some(w), Some(h)) => match (parseNumber(w), parseNumber(h)) {
+                    (Some(w), Some(h)) => Some((w, h)),
+                    _ => {
+                        println!("gui: usage: gui [WIDTH HEIGHT]");
+                        return 1;
+                    }
+                },
+                _ => None,
+            };
+            ui::run(size);
             0
         }
         "true" => 0,
         "false" => 1,
         "exit" => {
-            println!("exit: this is the only shell; use 'halt' to power off");
+            println!("exit: this is the only shell; use 'shutdown' to power off");
             1
         }
-        "halt" | "poweroff" => {
-            println!("System halted.");
-            port::outw(0x604, 0x2000); // QEMU ACPI power-off
-            interrupts::halt()
+        "shutdown" | "halt" | "poweroff" => {
+            // `shutdown -r` behaves like reboot, as in BusyBox.
+            if args[1..].iter().any(|a| a.as_str() == "-r") {
+                reboot()
+            } else {
+                powerOff()
+            }
         }
-        "reboot" => {
-            println!("Rebooting...");
-            port::outb(0x64, 0xFE); // pulse CPU reset line via the keyboard controller
-            interrupts::halt()
-        }
+        "reboot" => reboot(),
         other => {
             println!("sh: {}: not found", other);
             127
         }
     }
+}
+
+/// Powers the machine off. Tries the ACPI/PM ports of the common emulators in
+/// turn; with `-no-reboot` or a plain QEMU run, the first one exits QEMU. If
+/// none works (real hardware), the CPU is parked with interrupts off.
+fn powerOff() -> ! {
+    println!("Shutting down...");
+    port::outw(0x604, 0x2000); // QEMU (i440fx/q35 ACPI PM)
+    port::outw(0xB004, 0x2000); // older QEMU / Bochs
+    port::outw(0x4004, 0x3400); // VirtualBox
+    port::outw(0x600, 0x34); // Cloud Hypervisor / some firmwares
+    println!("It is now safe to turn off the computer.");
+    interrupts::halt()
+}
+
+fn reboot() -> ! {
+    println!("Rebooting...");
+    port::outb(0x64, 0xFE); // pulse the CPU reset line via the keyboard controller
+    interrupts::halt()
 }
 
 fn emit(io: &mut Io, s: &str) {
@@ -150,7 +178,7 @@ fn cmdHelp(io: &mut Io) -> i32 {
         io,
         "Commands: help echo pwd cd ls cat mkdir rmdir rm touch cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
-         \x20         gui true false halt reboot\n\
+         \x20         gui true false shutdown (halt, poweroff) reboot\n\
          Syntax:   cmd1 | cmd2   cmd > file   cmd >> file   cmd < file   a; b   VAR=x   $VAR   $?\n\
          Quoting:  'literal'  \"with $VAR\"   Line editing: Backspace, Ctrl-C, Ctrl-L\n",
     );
