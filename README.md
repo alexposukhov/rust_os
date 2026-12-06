@@ -59,6 +59,22 @@ Syntax: pipes `a | b`, redirection `> >> <`, sequencing `a; b`, variables
 / # gui            # desktop; drag windows with the mouse, Esc/Q to leave
 ```
 
+## Editor (`vi` / `vim`)
+
+`vi [file]` opens a vi-style modal editor (works in the QEMU window and over serial).
+
+| Mode | Keys |
+|------|------|
+| Normal | `h j k l` / arrows, `0 $ ^`, `w b`, `gg G` (`12G` goes to line 12), `x`, `dd`, `D`, `yy`, `p P` (line-wise), `J`, `r<char>`, `u`, `o O`, `i a I A`, `/text`, `n N`, `ZZ`; counts work (`3dd`, `5j`) |
+| Insert | type text, Enter, Backspace, Delete, Tab (4 spaces), arrows, `Esc` to leave |
+| Command (`:`) | `:w [file]`, `:q`, `:q!`, `:wq`, `:x`, `:NUMBER` |
+
+Files live in the ramfs, so they are lost on reboot. Example:
+```
+/ # vi /tmp/hello.txt        # press i, type, Esc, then :wq
+/ # cat /tmp/hello.txt
+```
+
 ## Layout
 
 ```
@@ -70,6 +86,7 @@ src/drivers/              serial, vga text, ps2 keyboard+mouse, pci, bga framebu
 src/process/              tasks + cooperative context switch
 src/fs/                   in-memory filesystem
 src/shell/                parser + builtin utilities
+src/editor/               vi-style text editor
 src/ui/                   desktop skeleton (windows, taskbar, cursor)
 ```
 

@@ -8,6 +8,15 @@ use crate::sync::Global;
 
 const QUEUE_SIZE: usize = 128;
 
+// Special key codes pushed into the input queue (not valid ASCII).
+pub const KEY_UP: u8 = 0x80;
+pub const KEY_DOWN: u8 = 0x81;
+pub const KEY_LEFT: u8 = 0x82;
+pub const KEY_RIGHT: u8 = 0x83;
+pub const KEY_HOME: u8 = 0x84;
+pub const KEY_END: u8 = 0x85;
+pub const KEY_DELETE: u8 = 0x86;
+
 struct State {
     queue: [u8; QUEUE_SIZE],
     head: usize,
@@ -116,11 +125,28 @@ fn keyByte(st: &mut State, sc: u8) {
     }
     let ext = st.ext;
     st.ext = false;
-    if ext {
-        return; // arrows/navigation are not used yet
-    }
     let release = sc & 0x80 != 0;
     let code = (sc & 0x7F) as usize;
+    if ext {
+        // Navigation keys are delivered as bytes >= 0x80 (the shell ignores
+        // them; the editor understands them).
+        if !release {
+            let special = match code {
+                0x48 => KEY_UP,
+                0x50 => KEY_DOWN,
+                0x4B => KEY_LEFT,
+                0x4D => KEY_RIGHT,
+                0x47 => KEY_HOME,
+                0x4F => KEY_END,
+                0x53 => KEY_DELETE,
+                _ => 0,
+            };
+            if special != 0 {
+                pushKey(st, special);
+            }
+        }
+        return;
+    }
     match code {
         0x2A | 0x36 => {
             st.shift = !release;

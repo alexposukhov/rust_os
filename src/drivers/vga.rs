@@ -27,6 +27,22 @@ fn put(row: usize, col: usize, ch: u8, color: u8) {
     unsafe { write_volatile(cell(row, col), value) }
 }
 
+/// Direct cell write for full-screen programs such as the editor.
+pub fn putCell(row: usize, col: usize, ch: u8, attr: u8) {
+    if row < ROWS && col < COLS {
+        put(row, col, ch, attr);
+    }
+}
+
+/// Moves the hardware cursor without touching the console's own position.
+pub fn setCursor(row: usize, col: usize) {
+    let pos = row * COLS + col;
+    outb(0x3D4, 0x0F);
+    outb(0x3D5, (pos & 0xFF) as u8);
+    outb(0x3D4, 0x0E);
+    outb(0x3D5, ((pos >> 8) & 0xFF) as u8);
+}
+
 fn updateCursor(v: &Vga) {
     let pos = v.row * COLS + v.col;
     outb(0x3D4, 0x0F);

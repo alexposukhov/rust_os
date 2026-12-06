@@ -5,7 +5,7 @@
 use super::{parseNumber, Io, Shell};
 use crate::drivers::{console, port};
 use crate::fs;
-use crate::{interrupts, memory, process, ui};
+use crate::{editor, interrupts, memory, process, ui};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -63,6 +63,10 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
         }
         "clear" => {
             console::clear();
+            0
+        }
+        "vi" | "vim" | "edit" => {
+            editor::run(sh.cwd, args.get(1).map(|s| s.as_str()));
             0
         }
         "gui" => {
@@ -178,7 +182,7 @@ fn cmdHelp(io: &mut Io) -> i32 {
         io,
         "Commands: help echo pwd cd ls cat mkdir rmdir rm touch cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
-         \x20         gui true false shutdown (halt, poweroff) reboot\n\
+         \x20         vi (vim) gui true false shutdown (halt, poweroff) reboot\n\
          Syntax:   cmd1 | cmd2   cmd > file   cmd >> file   cmd < file   a; b   VAR=x   $VAR   $?\n\
          Quoting:  'literal'  \"with $VAR\"   Line editing: Backspace, Ctrl-C, Ctrl-L\n",
     );

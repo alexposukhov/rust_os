@@ -23,6 +23,7 @@ macro_rules! println {
 
 mod boot;
 mod drivers;
+mod editor;
 mod fs;
 mod interrupts;
 mod memory;
