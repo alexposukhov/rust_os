@@ -50,6 +50,8 @@ pub fn run(sh: &mut Shell, args: &[String], io: &mut Io) -> i32 {
         "touch" => cmdTouch(sh, args),
         "chmod" => cmdChmod(sh, args),
         "tree" => cmdTree(sh, args, io),
+        "ifconfig" => cmdIfconfig(args, io),
+        "ping" => cmdPing(args),
         "mount" => cmdMount(sh, args, io),
         "umount" => cmdUmount(sh, args),
         "cp" => cmdCp(sh, args),
@@ -209,7 +211,7 @@ fn splitLines(data: &[u8]) -> Vec<&[u8]> {
 fn cmdHelp(io: &mut Io) -> i32 {
     emit(
         io,
-        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod mount umount tree cp mv head tail wc grep\n\
+        "Commands: help echo pwd cd ls cat mkdir rmdir rm touch chmod mount umount tree ifconfig ping cp mv head tail wc grep\n\
          \x20         sort seq ps spawn kill sleep free uptime uname env export clear\n\
          \x20         vi (vim) mc (commander) gui true false shutdown (halt, poweroff) reboot\n\
          Scripting: rush/rsh FILE, ./script.rsh (needs +x, .rsh and #!/bin/rsh), source, test/[ ],\n\
@@ -1190,6 +1192,116 @@ fn treeWalk(f: &fs::Fs, node: usize, prefix: &str, depth: usize, maxDepth: usize
             *files += 1;
         }
     }
+}
+
+/// `ifconfig` shows the interface; `ifconfig [eth0] IP [NETMASK [GATEWAY]]` changes it.
+fn cmdIfconfig(args: &[String], io: &mut Io) -> i32 {
+    use crate::net;
+    let mut ops: Vec<&String> = args[1..].iter().collect();
+    if ops.first().map_or(false, |a| a.as_str() == "eth0") {
+        ops.remove(0);
+    }
+    if !ops.is_empty() {
+        let cur = match net::info() {
+            Some(i) => i,
+            None => {
+                println!("ifconfig: no network interface");
+                return 1;
+            }
+        };
+        let ip = net::parseIp(ops[0]);
+        let mask = ops.get(1).map_or(Some(cur.mask), |m| net::parseIp(m));
+        let gw = ops.get(2).map_or(Some(cur.gateway), |g| net::parseIp(g));
+        return match (ip, mask, gw) {
+            (Some(ip), Some(mask), Some(gw)) => match net::configure(ip, mask, gw) {
+                Ok(()) => 0,
+                Err(e) => {
+                    println!("ifconfig: {}", e);
+                    1
+                }
+            },
+            _ => {
+                println!("ifconfig: usage: ifconfig [eth0] A.B.C.D [NETMASK [GATEWAY]]");
+                1
+            }
+        };
+    }
+    match net::info() {
+        Some(i) => {
+            emit(
+                io,
+                &format!(
+                    "eth0: UP\n  inet {}  netmask {}  gateway {}\n  ether {}\n",
+                    net::ipString(&i.ip),
+                    net::ipString(&i.mask),
+                    net::ipString(&i.gateway),
+                    net::macString(&i.mac)
+                ),
+            );
+            0
+        }
+        None => {
+            println!("ifconfig: no network interface (start QEMU with a virtio-net device, see run.sh)");
+            1
+        }
+    }
+}
+
+/// `ping [-c COUNT] A.B.C.D` - ICMP echo; Ctrl-C stops it. Host names need DNS (not implemented).
+fn cmdPing(args: &[String]) -> i32 {
+    use crate::net;
+    let mut count = 4u16;
+    let mut target: Option<&String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "-c" {
+            match args.get(i + 1).and_then(|v| v.parse::<u16>().ok()) {
+                Some(n) if n > 0 => count = n,
+                _ => {
+                    println!("ping: -c needs a positive number");
+                    return 1;
+                }
+            }
+            i += 2;
+        } else {
+            target = Some(&args[i]);
+            i += 1;
+        }
+    }
+    let dst = match target.and_then(|t| net::parseIp(t)) {
+        Some(d) => d,
+        None => {
+            println!("ping: usage: ping [-c COUNT] A.B.C.D (host names are not supported: no DNS yet)");
+            return 1;
+        }
+    };
+    println!("PING {}: 32 data bytes", net::ipString(&dst));
+    let (mut sent, mut got) = (0u32, 0u32);
+    for seq in 1..=count {
+        if console::interrupted() {
+            break;
+        }
+        sent += 1;
+        match net::ping(dst, seq) {
+            Ok(Some((ttl, ms))) => {
+                got += 1;
+                println!("40 bytes from {}: icmp_seq={} ttl={} time={} ms", net::ipString(&dst), seq, ttl, ms);
+            }
+            Ok(None) => println!("request timeout for icmp_seq={}", seq),
+            Err(e) => {
+                println!("ping: {}", e);
+                break;
+            }
+        }
+        if seq < count {
+            let until = interrupts::ticks() + interrupts::TICK_HZ;
+            while interrupts::ticks() < until && !console::interrupted() {
+                interrupts::waitForInterrupt();
+            }
+        }
+    }
+    println!("{} packets transmitted, {} received", sent, got);
+    if got > 0 { 0 } else { 1 }
 }
 
 fn cmdUmount(sh: &mut Shell, args: &[String]) -> i32 {

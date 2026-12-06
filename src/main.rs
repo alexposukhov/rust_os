@@ -28,6 +28,7 @@ mod editor;
 mod fs;
 mod interrupts;
 mod memory;
+mod net;
 mod process;
 mod runtime;
 mod rush;
@@ -54,6 +55,7 @@ pub extern "C" fn kernelMain(magic: u32, info: usize) -> ! {
     interrupts::init();
     drivers::ps2::init();
     process::init();
+    net::init();
     interrupts::enable();
     println!("boot: interrupts on, timer {} Hz", interrupts::TICK_HZ);
 

@@ -11,6 +11,7 @@
 #                                         virtio-9p (default: ./share, created if
 #                                         missing); in RustOS: mount -t 9p hostshare /mnt
 #              NO9P=1 ./run.sh            do not attach the 9p device
+#              NONET=1 ./run.sh           do not attach the virtio network card
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -46,6 +47,15 @@ if [ "${NO9P:-0}" != "1" ]; then
     )
 fi
 
+NET_ARGS=()
+if [ "${NONET:-0}" != "1" ]; then
+    # User-mode (SLIRP) networking: guest 10.0.2.15, gateway 10.0.2.2, no root needed.
+    NET_ARGS=(
+        -netdev "user,id=net0"
+        -device "virtio-net-pci,netdev=net0,disable-modern=on"
+    )
+fi
+
 # -vga std     : Bochs VGA, required by the `gui` command
 # -serial stdio: shell also usable from this terminal
 # -no-reboot   : `reboot` exits QEMU instead of looping
@@ -56,4 +66,5 @@ exec qemu-system-x86_64 \
     -serial stdio \
     -no-reboot \
     ${SHARE_ARGS[@]+"${SHARE_ARGS[@]}"} \
+    ${NET_ARGS[@]+"${NET_ARGS[@]}"} \
     "$@"

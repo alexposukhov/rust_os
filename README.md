@@ -139,6 +139,26 @@ Limits: names added/removed on the host later need `umount` + `mount`; files ove
 are refused; `mv` works only inside the same share (`cp` works across filesystems);
 `chmod` on a share changes only the in-guest view; permissions follow the host user running QEMU.
 
+## Networking (`ifconfig`, `ping`)
+
+`run.sh` attaches a legacy virtio-net card on QEMU user-mode networking (`NONET=1` disables
+it): `-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on`. The boot
+log prints `net: eth0 <mac> 10.0.2.15`. Defaults match QEMU's built-in network: address
+10.0.2.15/24, gateway 10.0.2.2 (the host as seen by the guest), DNS server 10.0.2.3.
+
+```
+/ # ifconfig                       # show address, mask, gateway, MAC
+/ # ping 10.0.2.2                  # the gateway (4 pings; -c N, Ctrl-C stops)
+/ # ping 10.0.2.3
+/ # ifconfig eth0 10.0.2.20 255.255.255.0 10.0.2.2   # change settings
+```
+Layers: `src/drivers/virtio.rs` (shared transport) and `virtionet.rs` (NIC) -> `src/net/`
+(Ethernet, ARP, IPv4, ICMP echo). Frames are received by polling while a command waits, so
+there is no background reception and ping times have 10 ms granularity. Not implemented:
+UDP, TCP, DHCP, DNS (so `ping` takes only dotted addresses), IPv6, fragmentation.
+SLIRP does not forward ICMP to the real internet in every setup, so pinging external
+addresses may time out even though 10.0.2.2/10.0.2.3 answer.
+
 ## Midterm Commander (`mc`)
 
 `mc` opens a two-panel file manager (like Midnight Commander). The left panel starts
