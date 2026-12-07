@@ -115,10 +115,10 @@ closes it; WEB/FILES open it again). The browser has BACK, an address bar and GO
   links (blue, underlined), image alt text, form fields as `[_____]`. No CSS, images or JavaScript;
   forms cannot be submitted. Text is drawn in capitals (the built-in 5x7 font has no lower case).
 * Loading blocks the desktop (the cursor freezes) until the server answers or times out.
-* **HTTPS is not supported (no TLS).** `http://google.com` answers with a redirect to
-  `https://www.google.com`, so Google and most other big sites cannot be opened; the browser
-  says so. Plain-HTTP sites such as `http://example.com`, `http://neverssl.com` or a server on
-  the host (`python3 -m http.server 8000`, open `http://10.0.2.2:8000/`) work.
+* **HTTPS works** (`https://example.com`, `https://www.google.com`, redirects to https are
+  followed), with the limits listed under "HTTP (`curl`)": TLS 1.2 only and the server
+  certificate is **not verified**, so do not type passwords. Plain-HTTP sites and a server on
+  the host (`python3 -m http.server 8000`, open `http://10.0.2.2:8000/`) work too.
 
 ## Mounting (`mount`, `umount`)
 
@@ -197,15 +197,20 @@ log prints `net: eth0 <mac> 10.0.2.15`. Defaults match QEMU's built-in network: 
 Options: `-X METHOD`, `-d DATA|@FILE` (implies POST), `-H 'Name: value'` (repeatable), `-i`, `-o FILE`.
 The host as seen from the guest is `10.0.2.2`, so `python3 -m http.server 8000` on the
 host serves GETs, and `nc -l 8000` on the host prints a raw POST. Host names are resolved
-through QEMU's DNS (10.0.2.3). Only plain `http://` works: **there is no TLS, so
-`https://` URLs are refused**. The client speaks HTTP/1.0 with `Connection: close`,
+through QEMU's DNS (10.0.2.3). `https://` is supported through a from-scratch TLS 1.2
+client (`src/net/tls.rs`, primitives in `src/net/crypto/`: SHA-256/HMAC, AES-128-GCM, X25519).
+It offers only `ECDHE_{RSA,ECDSA}_WITH_AES_128_GCM_SHA256`, so servers that require TLS 1.3
+only, or other ciphers, fail with a TLS error. **Security limits: the server certificate and
+key-exchange signature are not verified (no X.509/RSA/ECDSA, no CA store), so an active
+man-in-the-middle is not detected; under QEMU's default CPU (no RDRAND) random numbers come
+from the TSC/timer, which is weaker than a real entropy source.** The client speaks HTTP/1.0 with `Connection: close`,
 follows no redirects, and stops at 4 MiB. Underneath: `src/net/` has UDP, a DNS resolver
-(`dns.rs`), a blocking stop-and-wait TCP client (`tcp.rs`) and the HTTP client (`http.rs`).
+(`dns.rs`), a blocking stop-and-wait TCP client (`tcp.rs`), TLS (`tls.rs`) and the HTTP client (`http.rs`).
 
 Layers: `src/drivers/virtio.rs` (shared transport) and `virtionet.rs` (NIC) -> `src/net/`
 (Ethernet, ARP, IPv4, ICMP echo). Frames are received by polling while a command waits, so
 there is no background reception and ping times have 10 ms granularity. Not implemented:
-a TCP server, DHCP, TLS, IPv6, IP fragmentation (`ping` takes only dotted addresses; `curl` resolves names).
+a TCP server, DHCP, TLS 1.3 / certificate verification, IPv6, IP fragmentation (`ping` takes only dotted addresses; `curl` resolves names).
 SLIRP does not forward ICMP to the real internet in every setup, so pinging external
 addresses may time out even though 10.0.2.2/10.0.2.3 answer.
 

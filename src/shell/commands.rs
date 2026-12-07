@@ -1306,7 +1306,7 @@ fn cmdPing(args: &[String]) -> i32 {
 }
 
 /// `curl [-X METHOD] [-d DATA|@FILE] [-H "Name: value"] [-i] [-o FILE] http://host[:port]/path`
-/// GET by default, POST when -d is given. Plain HTTP only (no TLS).
+/// GET by default, POST when -d is given. https:// uses TLS 1.2 (certificates not verified).
 fn cmdCurl(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
     use crate::net;
     let mut method: Option<String> = None;
@@ -1340,7 +1340,7 @@ fn cmdCurl(sh: &Shell, args: &[String], io: &mut Io) -> i32 {
     let url = match url {
         Some(u) => u,
         None => {
-            println!("curl: usage: curl [-X METHOD] [-d DATA|@FILE] [-H 'Name: value'] [-i] [-o FILE] http://host[:port]/path");
+            println!("curl: usage: curl [-X METHOD] [-d DATA|@FILE] [-H 'Name: value'] [-i] [-o FILE] http[s]://host[:port]/path");
             return 1;
         }
     };

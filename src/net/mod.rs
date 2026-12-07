@@ -1,6 +1,7 @@
 //! Minimal network stack on top of the virtio-net driver: Ethernet, ARP,
 //! IPv4, ICMP echo (ping), UDP (for DNS), a blocking TCP client (tcp.rs),
-//! a DNS resolver (dns.rs) and an HTTP/1.0 client (http.rs). No TLS, no TCP server.
+//! a DNS resolver (dns.rs), an HTTP/1.0 client (http.rs) and TLS 1.2 for https://
+//! (tls.rs, crypto/). No TCP server.
 //!
 //! Design decisions:
 //!   * No interrupts: frames are received by polling (`pollOnce`), which the
@@ -12,6 +13,8 @@
 pub mod http;
 mod dns;
 mod tcp;
+mod crypto;
+mod tls;
 
 use crate::drivers::virtionet::NetDevice;
 use crate::interrupts;

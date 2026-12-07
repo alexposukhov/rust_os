@@ -7,9 +7,8 @@
 //!     calls `runPending`.
 //!   * HTML is laid out once per load into fixed-width lines (html.rs), so the
 //!     window cannot be resized.
-//!   * Plain HTTP only. Redirects (301/302/303/307/308) are followed up to 6
-//!     times; a redirect or URL to https:// shows an explanation page because
-//!     RustOS has no TLS.
+//!   * http:// and https:// (TLS 1.2, certificates not verified, see
+//!     net/tls.rs). Redirects (301/302/303/307/308) are followed up to 6 times.
 //!   * Keys: with the address bar focused (click it, or press `g`) typing edits
 //!     the URL, Enter loads, Esc cancels. Otherwise Up/Down/PgUp/PgDn/Home/End
 //!     scroll and Backspace goes back.
@@ -34,13 +33,14 @@ const HOME_PAGE: &str = "<h1>RustOS Browser</h1>\
 <p>Click the address bar (or press g), type a URL, press Enter.</p>\
 <h2>Try</h2>\
 <ul>\
+<li><a href=\"https://example.com/\">https://example.com</a></li>\
 <li><a href=\"http://example.com/\">example.com</a></li>\
 <li><a href=\"http://neverssl.com/\">neverssl.com</a></li>\
 <li><a href=\"http://10.0.2.2:8000/\">http://10.0.2.2:8000/</a> - a server on the host (python3 -m http.server 8000)</li>\
 </ul>\
 <h2>Limits</h2>\
 <ul>\
-<li>No HTTPS (no TLS yet): most big sites, e.g. google.com, redirect to https and cannot be opened.</li>\
+<li>HTTPS works (TLS 1.2 with AES-128-GCM only) but the server certificate is NOT verified: do not enter passwords. Sites that only offer TLS 1.3 cannot be opened.</li>\
 <li>No CSS, images or JavaScript. Forms are shown but cannot be submitted.</li>\
 </ul>";
 
@@ -157,10 +157,6 @@ impl Browser {
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = headerValue(&resp.head, "location") {
                     cur = html::resolveUrl(&cur, &loc);
-                    if cur.starts_with("https://") {
-                        self.showError(&cur, "THIS SITE REDIRECTS TO HTTPS. RUSTOS HAS NO TLS YET, SO ENCRYPTED SITES CANNOT BE OPENED. TRY AN HTTP SITE LIKE http://example.com/");
-                        return;
-                    }
                     continue;
                 }
             }
